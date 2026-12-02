@@ -1,102 +1,101 @@
 ---
 name: writing-project-documentation
-description: Use when writing, updating, reviewing, or consolidating software project documentation, or when code changes affect documented behavior, interfaces, configuration, or workflows. Also applies to stale guidance and current documentation mixed with development history.
+description: Use when writing, updating, reviewing, or consolidating project documentation, or when code changes affect documented behavior, interfaces, configuration, or workflows. Also use to fix stale docs or strip development history out of current guides.
 ---
 
 # Writing Project Documentation
 
-**Project-specific documentation requirements always take precedence over this skill.** Read applicable `AGENTS.md` files, documentation policies, and nearby conventions first. Follow the project's language, structure, naming, lifecycle, and reporting requirements; use this skill where compatible.
+**Project-specific documentation rules always take precedence.** Read applicable `AGENTS.md` files, documentation policies, and nearby docs first, and follow the project's language, structure, naming, lifecycle, and reporting conventions.
 
-Write for a reader who has the project but not the conversation. Preserve information that helps them act, understand a constraint, or make a decision. Keep necessary documentation current while reducing facts maintained by hand in multiple places.
+Write for a reader who has the repository, not the conversation. Keep what helps them act, understand a constraint, or make a decision, and avoid maintaining the same fact by hand in multiple places.
 
 ## Decide what belongs in documentation
 
-Identify the reader's task and what they should be able to do or understand afterward. Distinguish instructions for doing something, reference facts, and explanations of why. Choose a structure suited to that purpose; do not impose a directory taxonomy or template.
+Start from the reader's task. Separate how-to steps, reference facts, and explanations of why, and fit the structure to that goal instead of forcing a fixed template. State prerequisites that affect the task, and explain project-specific concepts without assuming insider context.
 
-State prerequisites that materially affect the task. Explain project-specific concepts without assuming familiarity with internal conventions or earlier discussions.
+Respect the document's role:
 
-Also identify the document's lifecycle. Current guides describe the supported system; specifications state requirements; task records preserve conclusions and evidence for a particular baseline. An active specification can remain authoritative for its task even when dated. Age alone does not establish validity.
+- **Current guides** describe how the system works today.
+- **Specifications** state requirements. An active spec still governs its task even if it was written earlier.
+- **Task records** capture conclusions and check results for a specific task or snapshot.
 
-Before adding text, find its existing home and decide whether prose adds value:
+Before adding prose, find its existing home and decide whether a doc is the right place:
 
 | Information | Preferred home |
 | --- | --- |
-| Fields, enumerations, defaults, resource values | Types, schemas, configuration, or resources; generate reference material when useful |
-| Local implementation mechanics | Clear code; nearby comments for non-obvious reasons, with focused tests where appropriate |
-| Cross-module contracts, lifecycle rules, important invariants | A focused explanation or reference linked to relevant implementation and checks |
-| Installation, operation, troubleshooting, extension steps | A task-oriented guide with necessary prerequisites and observable outcomes |
-| Goals, accepted requirements, constraints, decision rationale | Design or specification documents; decision records when their history matters |
+| Fields, enums, defaults, resource values | Types, schemas, config, or data files; generate reference docs when useful |
+| Local implementation details | Clear code, brief comments for non-obvious reasons, and focused tests |
+| Cross-module contracts, lifecycle rules, invariants | A focused explanation or reference linked to the owning code and checks |
+| Setup, operation, troubleshooting, extension steps | A task-oriented guide with prerequisites and expected results |
+| Goals, accepted requirements, constraints, trade-offs | Design docs or specs; decision records when the history matters |
 
-Source code is evidence of implemented behavior, not proof that behavior meets the requirements. Keep user-facing guidance usable without requiring readers to reconstruct a workflow from source.
+Code shows what is built, not whether it meets requirements. Keep user-facing guides usable without forcing readers into the source code. In developer guides, point responsibilities and workflows to real entry points, key types, and tests so readers can find and modify the implementation.
 
-In developer guides, connect responsibilities and workflows to verified code entry points, key types, and relevant checks so readers can explore and modify the implementation.
-
-Maintain one authoritative full definition of a rule. Elsewhere, provide the short context needed by that reader and a precise link. Necessary summaries are useful; independently maintained competing definitions are not.
+Keep one full definition of a rule. Elsewhere, give only the brief context that reader needs and a direct link. Short linked summaries help; copy-pasted definitions drift.
 
 ## Write the current meaning
 
-Edit the existing explanation around its final meaning instead of appending a report of the change.
+Update existing explanations around how things work now instead of appending a note about the edit.
 
-- State the behavior or requirement directly, including conditions, limits, and consequences that affect use.
-- For procedures, include necessary prerequisites, actions, expected results, and relevant failure or recovery behavior.
-- Distinguish implemented facts, accepted but unimplemented requirements, proposals, and unresolved questions. Make uncertainty explicit rather than completing gaps from assumption.
-- Give sections descriptive headings and enough context to make sense when found through search.
-- Preserve reasons and trade-offs that still affect decisions. Remove conversational attribution, abandoned suggestions, revision sequences, and completion announcements from current guidance.
+- State behavior and requirements directly, with conditions, limits, and practical consequences.
+- For procedures, cover prerequisites, steps, expected results, and failure or recovery paths.
+- Separate current behavior, unbuilt requirements, proposals, and open questions. Mark unknowns explicitly instead of guessing.
+- Use clear headings and enough standalone context that a section makes sense when found via search.
+- Keep reasons and trade-offs that still inform decisions. Cut chat attribution, dropped ideas, edit play-by-play, and completion announcements from current docs.
 
-For example, after verifying timeout and status behavior, replace:
+For example, replace:
 
 > This round we removed timeout retries after user feedback. The focused test passed.
 
-Into a statement of the verified behavior and its implications:
+With the actual behavior and what the caller needs to do:
 
-> The client does not automatically retry a timed-out submission. A timeout can occur after server acceptance. Check status using the operation ID before resubmitting; if no ID was received, reconcile acceptance with the server first.
+> The client does not automatically retry a timed-out submission. A timeout can happen after the server has already accepted the request. Check status with the operation ID before resubmitting; if no ID came back, confirm whether the server accepted it first.
 
-Keep verification evidence in the relevant task record or delivery note. Create a separate record when the project requires it or it has a concrete follow-up purpose. Avoid creating a new historical document for every edit.
+Keep test logs and progress notes in the task record or delivery summary; create a new record only when the project requires one or follow-up work needs it.
 
-## Use understandable language
+## Use clear language
 
-Use familiar, precise words and established project names consistently. Explain unfamiliar terms where readers need them, and connect project concepts to actual code identifiers. Use abbreviations when they help readers, establishing their meaning on first use. Introduce a new term only when existing terminology cannot adequately name the concept; define it explicitly.
+Use plain, precise words and the project's established names consistently. Explain unfamiliar terms where readers need them, tie concepts to real code identifiers, and spell out abbreviations on first use. Coin a new term only when existing names do not fit, and define it immediately.
 
-Define concepts through their meaning, scope, conditions, and use. Describe required actions directly.
+Define concepts by what they mean, when they apply, and how to use them. Describe required actions directly.
 
-Add a corrective contrast only to address evidenced confusion: a user question that reveals the confusion, an observed misuse, or a documented incident. A merely plausible misunderstanding is not evidence. Do not invent alternative interpretations to rebut.
+Add "not X, but Y" clarifications only for real confusion (a user question, an observed mistake, or a past incident). Do not invent misunderstandings just to argue against them.
 
-State verified restrictions, unsupported behavior, and failure conditions explicitly, using negative statements when they convey those facts directly. Compare real alternatives when the task calls for a comparison.
+State real limits, unsupported cases, and failure conditions plainly; negative phrasing is fine when it states a restriction directly. Compare real alternatives when the reader has to choose.
 
-## Synchronize from the behavior change
+## Sync docs from behavior changes
 
-For a code-related update, inspect what changed in behavior, contracts, configuration, compatibility, or workflows. A file list alone does not reveal all affected documentation.
+When code changes, trace what changed in behavior, contracts, config, compatibility, or workflows; a changed file list alone misses affected docs.
 
-1. Find the authoritative explanation. Search for affected concepts, old and new identifiers, removed options, and previous behavior. Follow relevant links and check entry-point summaries, examples, tables, and limitations, including outside the initially named page.
-2. Update affected current documentation in the same change. Repair or remove stale summaries and references alongside the full definition. When moving or consolidating content, preserve unique constraints and repair incoming links.
-3. If implementation conflicts with an accepted requirement, preserve the requirement and expose the discrepancy. Follow project reporting rules; do not silently redefine intended behavior to match a bug. If evidence is insufficient, identify what remains unverified.
-4. Read the complete affected sections after editing. Ensure the explanation is coherent and no contradictory old instruction remains elsewhere in the relevant current documentation.
+1. Find the main explanation and all affected mentions. Search for related concepts, old and new identifiers, removed options, and old behavior. Follow links into overview pages, examples, tables, and caveats.
+2. Update current docs in the same change. Fix or remove stale summaries alongside the main definition, keep unique constraints when moving or merging text, and repair incoming links.
+3. When code conflicts with an accepted requirement, keep the requirement and report the conflict under project rules. Never rewrite intended behavior to match a bug. If you cannot tell which side is right, say what remains unconfirmed.
+4. Re-read the full sections you touched so the explanation stays coherent and no contradictory old guidance remains.
 
-An internal refactor may require no prose change when documented behavior and guidance remain correct. Determine the impact rather than modifying documentation merely to show activity. Leave historical evidence tied to its original baseline; move still-relevant conclusions into current guidance when needed.
+Skip doc edits for pure internal refactors when documented behavior is unchanged. Leave historical task records tied to their original state, and pull still-relevant conclusions into current guides when needed.
 
-## Address repeated staleness
+## Fix recurring drift
 
-When a passage becomes outdated repeatedly, assess its maintenance model as well as its accuracy:
+When the same passage keeps going stale, fix how it is maintained rather than only patching the wording:
 
-- Consolidate duplicated definitions and retain necessary linked summaries.
-- Generate mechanically derivable reference facts from their source instead of copying them manually. Edit generated content through that source.
-- Move local implementation explanations closer to the owning code when appropriate.
-- Remove prose that no longer serves a reader, preserving useful information and navigation before deleting it.
-- For necessary, repeatedly missed contracts, make the relationship to the owning implementation or check discoverable. Propose targeted automation when its benefit justifies the cost.
+- Merge duplicate definitions into one place and keep short linked summaries where needed.
+- Generate reference facts (fields, flags, defaults) from source code or schemas instead of copying them by hand, and edit them through that source.
+- Move local implementation notes next to the owning code.
+- Delete prose that no longer helps any reader, after preserving any useful facts or links.
+- For important contracts that keep getting missed, link the doc to the owning code or tests; suggest targeted automation only when it pays for itself.
 
-Keep improvements within the task's scope. This skill does not require a new generator, dependency map, CI system, or repository-wide cleanup.
+Keep structural cleanup within the current task's scope.
 
-## Verify the useful claims
+## Check your claims
 
-Use checks suited to the changed content: links and paths, executable examples, configuration validation, generated-output comparisons, or tests covering a documented contract. Run commands only when appropriate to the environment and authorized scope. State verification limits accurately.
+Match your checks to what changed: links and file paths, runnable examples, config validation, regenerated reference output, or tests covering documented behavior.
 
-Before delivery, check:
+Before finishing, check:
 
-- Can a reader understand the scope and act without the development conversation?
-- Are unfamiliar terms explained and corrective contrasts supported by evidence of confusion?
-- Are behavior, requirements, and uncertainty distinguishable, with necessary reasons preserved?
-- Have affected definitions, summaries, examples, and links been reconciled?
-- Do current guides describe the system directly, with task progress and verification history in their proper place?
-- What evidence supports the changed claims, and what remains unchecked?
+- Can a reader act without the chat history?
+- Are unfamiliar terms defined, and are any "not X, but Y" notes backed by real confusion?
+- Are current behavior, unbuilt requirements, and open questions clearly separated?
+- Are affected definitions, summaries, examples, and links updated together?
+- Are progress notes and test logs kept out of current guides?
 
-A recently edited file, a new review date, or a passing link checker does not establish semantic accuracy. Report what changed, the relevant verification, and unresolved discrepancies concisely; avoid claiming exhaustive freshness without evidence.
+A passing link check or a recent edit date does not prove accuracy. In your reply, state plainly what changed, what you checked, and anything left unconfirmed or conflicting with the code.
