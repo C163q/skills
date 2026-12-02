@@ -1,6 +1,6 @@
 ---
 name: dsh-subagent
-description: Use only when the user explicitly asks to delegate work to DeepSeek Harness (dsh), manage a delegated dsh Session, or invokes this skill.
+description: Delegate work to DeepSeek Harness (dsh), follow the Session, and verify its result. Use only on explicit user request.
 disable-model-invocation: true
 ---
 
@@ -8,42 +8,55 @@ disable-model-invocation: true
 
 Use the actual `dsh` CLI for the requested delegation. DeepSeek Harness users invoke this skill with `/dsh-subagent`. Keep the overall task in the parent agent and verify the delegated result.
 
-## Start a persistent local Session
+## Set the scope
 
-Use a working `dsh` binary, a configured provider credential, Python 3.9+, and a POSIX host with loopback HTTP and background process support. The controller talks to a private `dsh web` server. It makes short HTTP calls, so the parent agent can continue working between checks.
+Use `dsh`, a configured provider credential, Python 3.9+, and a POSIX host that permits loopback HTTP and a persistent background process. The control service is local. The selected provider processes model-visible inputs and may receive auxiliary requests. Carry over the task's restrictions on tools, files, and provider traffic. For an excerpt-only task, pass the excerpt and restrict the delegated workspace and tools to the authorized data. The read-only file policy alone does not prevent reads or network access.
 
-Resolve `ctl` from this skill's directory. Create a private state directory. Start the server command as a managed background job, retain its process handle, and keep the log private. Use a configured `DSH_HOME` dedicated to this delegation when available. Keep that home for future restarts.
+## Start and submit
+
+Resolve `ctl` from this skill's directory and set `work` to the authorized workspace. Use an authorized, configured `DSH_HOME`. A dedicated home avoids changing a shared default model when selecting an explicit route. Keep the state directory, DSH home, and owned process handle for follow-ups.
 
 ```sh
 ctl=/absolute/path/to/dsh-subagent/scripts/dsh_subagent.py
+work=$PWD
 state=$(mktemp -d /tmp/dsh-agent.XXXXXX)
 umask 077
 DSH_PERMISSION_MODE=read-only dsh web --host 127.0.0.1 --port 0 --no-open \
-  </dev/null >"$state/web.log" 2>&1
-```
-
-Check readiness without printing the startup URL. Wait for `grep -q '^dsh web: http://127\.0\.0\.1:' "$state/web.log"` to succeed, or inspect the job if it exits. Then run this in a separate call.
-
-```sh
+  </dev/null >"$state/web.log" 2>&1 &
+dsh_pid=$!
+attempt=0
+until grep -q '^dsh web: http://127\.0\.0\.1:' "$state/web.log"; do
+  kill -0 "$dsh_pid" 2>/dev/null && [ "$attempt" -lt 30 ] || exit 1
+  sleep 1
+  attempt=$((attempt + 1))
+done
 python3 "$ctl" "$state" start --cwd "$work" 'Review the parser and report findings with file paths.'
 ```
 
-`start` returns the `sessionId` and prompt receipt before the model finishes. Save the Session ID, state directory, DSH home, and server handle. Use the authorized workspace as `work`. Select `workspace-write` on a fresh server and Session when the task calls for edits. The Python client does not answer interactive approval or question requests. Inspect `pendingInput` if work stalls.
+If the host reaps shell background jobs, run the server command in its managed background process facility and retain that handle. If startup fails, inspect diagnostics without printing the startup URL, which contains the owner token. `EPERM` at launch or on the client can mean the host sandbox blocks loopback. Use the host's permitted loopback and provider access for both processes. See the [protocol reference](references/protocol.md) when the task limits provider or ancillary requests.
 
-Omit model flags to use the profile default. For the route tested with this skill, add `--provider deepseek-official --model deepseek-flash` before the prompt. This selection may update the profile's default model, so use a dedicated profile home for explicit overrides. Prompts can be passed on stdin by using `-`.
+Omit model flags to use the profile default. For DeepSeek V4.1 Flash on the official dsh route, put `--provider deepseek-official --model deepseek-flash` before the prompt. Check the configured endpoint if the user specifies who must receive the request. Use `workspace-write` on a fresh server and Session when authorized edits are required. Use `-` as the prompt to read it from stdin.
+
+## Follow the requested work
+
+`start` and `send` return admission receipts. Save `sessionId` and `requestId`. Work on independent steps while dsh runs, then wait for that request in bounded calls. A timeout leaves the turn running. If `wait` reports `input-required`, handle the concrete approval or question in an authorized dsh client attached to that server, or tell the user what is blocking progress. The Python controller does not answer interactive requests. After a normal completion, retrieve the full same-turn answer and verify it against the original task.
 
 | Action | Arguments after `python3 "$ctl" "$state"` |
 | --- | --- |
-| Check live state, turn number and recent committed progress | `status` |
-| Read a small page of human and assistant messages | `history --limit 5` |
-| Filter and read matching full messages | `history --kind assistant --query 'parser' --full` |
-| Follow up in the same Session when idle | `send 'Check malformed input too.'` |
-| Insert an instruction at the next step of the running turn | `steer "$turn" 'Prioritize malformed input.'` |
-| Cancel the current turn | `interrupt "$turn"` |
-| Reconnect after restarting the server | `attach` |
+| Check state and recent progress | `status` |
+| Wait for a particular prompt and read its full completed answer | `wait --request-id "$request_id" --timeout 45 --full` |
+| Browse messages | `history --limit 5` |
+| Inspect the actual model route or audit tool calls | `history --kind route --kind tool --full` |
+| Recover an unconfirmed explicit selection while idle | `select-model --provider deepseek-official --model deepseek-flash` |
+| Follow up when idle | `send 'Check malformed input too.'` |
+| Insert an instruction at the next step of a running turn | `steer "$turn" 'Prioritize malformed input.'` |
+| Cancel the running turn | `interrupt "$turn"` |
+| Reconnect to the saved Session after a restart | `attach` |
 
-Use `turn.number` from `status` for `steer` and `interrupt`. The client checks the active turn before submitting either operation. dsh checks admission separately, so a turn can finish between the two calls. Check the resulting history before resending a message or claiming same-turn delivery. After cancelling, look for `reason.kind: aborted` on the relevant `turn/end`. Cancellation preserves pending inbox entries and completed edits.
+Only `reason: completed` reports a normal turn end. Use the returned answer, or check history if the result has no text. Other terminal outcomes include `aborted`, `error`, and `max-tokens`. After uncertain prompt submission, check `wait` or `history --kind inbox --query "$request_id"`. Reuse the original ID with `--request-id` only for the same submission. If `start` created the Session but model selection failed, run `select-model` and then `send` the original prompt. The controller blocks submissions while an explicit selection is unconfirmed.
 
-History pages arrive in chronological order within a backward window. For the next page, pass `--before` with `nextBeforeSeq` and `--through` with `throughSeq`, including when the filtered page is empty. Repeat `--kind` to include more types. Filtering changes only what the parent reads. dsh restores and compacts its own model context.
+Use `turn.number` from `status` for `steer` and `interrupt`. A turn can finish between the local check and server admission. Check history to confirm which turn received the message or whether the target turn ended as `aborted`. Cancellation preserves pending inbox entries and completed edits.
 
-After a server restart, keep the same DSH home and state directory, overwrite `web.log` with the new startup log, then call `attach`. A cold Session can be inspected immediately. The next `send` resumes it. Stop only the server you launched, and keep its home if the Session should remain resumable. For direct HTTP calls or troubleshooting, read [the protocol reference](references/protocol.md).
+History pages are chronological within backward windows. To page back, pass `--before` with `nextBeforeSeq` and `--through` with `throughSeq`, even when filters hide all displayed rows. Filtering affects only the parent view. dsh restores and compacts its own model context.
+
+Stop the owned server after collecting the result unless the user wants it to keep running. To restart, reuse the DSH home and state directory, overwrite `web.log` with the new startup log, then call `attach`. Cold history is readable and the next `send` resumes the Session.

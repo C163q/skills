@@ -423,10 +423,14 @@ class Broker:
         self.turn_seq = last_id
         with self.events_lock:
             if last_id > 0:
-                status = "unknown" if saved.get("inProgress") else (saved.get("lastStatus") or "completed")
-                self.turn = {"id": last_id, "status": status}
+                outcome = next((entry.get("outcome") for entry in reversed(self.recorded_turns)
+                                if entry["id"] == last_id), None)
+                status = saved.get("lastStatus") if saved.get("lastTurnId") == last_id else None
+                if not status or saved.get("inProgress"):
+                    status = "unknown"
+                self.turn = outcome or {"id": last_id, "status": status}
         if saved.get("inProgress"):
-            self._save_session(in_progress=False, last_status="unknown")
+            self._save_session(in_progress=False, last_status=self.turn["status"] if self.turn else "unknown")
 
     def _record_progress(self, key, value):
         self.progress[key] = value
@@ -504,7 +508,6 @@ class Broker:
                 })
 
     def on_prompt_response(self, rid, message):
-        save_status = None
         with self.events_lock:
             if rid in self.superseded_prompt_ids:
                 self.superseded_prompt_ids.discard(rid)
@@ -517,20 +520,16 @@ class Broker:
                 detail = err.get("message") if isinstance(err, dict) else str(err)
                 self.turn["status"] = "failed"
                 self.turn["error"] = preview(detail)
-                save_status = "failed"
             else:
                 result = message.get("result") or {}
                 stop_reason = result.get("stopReason")
-                status = "cancelled" if stop_reason == "cancelled" else "completed"
+                status = {"cancelled": "cancelled", "end_turn": "completed"}.get(stop_reason, "failed")
                 self.turn["status"] = status
                 if stop_reason:
                     self.turn["stopReason"] = stop_reason
                 if usage := result.get("usage"):
                     self.turn["usage"] = usage
-                save_status = status
-        if save_status:
-            with suppress(OSError):
-                self._save_session(in_progress=False, last_status=save_status)
+            self._persist_turn_outcome()
 
     def on_acp_exit(self):
         with self.events_lock:
@@ -538,6 +537,23 @@ class Broker:
                 self.active_prompt_id = None
                 self.turn["status"] = "failed"
                 self.turn["error"] = "ACP server exited unexpectedly. Inspect broker.log"
+                self._persist_turn_outcome()
+
+    def _persist_turn_outcome(self):
+        # Caller holds events_lock, so a new turn cannot overtake this write.
+        self.recorded_turns[-1]["outcome"] = dict(self.turn)
+        with suppress(OSError):
+            self._save_recorded_turns()
+            self._save_session(in_progress=False, last_status=self.turn["status"])
+
+    def turn_status(self, turn_id):
+        with self.events_lock:
+            if self.turn and str(self.turn["id"]) == turn_id:
+                return dict(self.turn)
+            for entry in self.recorded_turns:
+                if str(entry["id"]) == turn_id:
+                    return entry.get("outcome", {"id": entry["id"], "status": "unknown"})
+        raise RuntimeError("Turn ID was not found in this session")
 
     def status(self):
         with self.events_lock:
@@ -687,6 +703,8 @@ class Broker:
         current = self.status()
         if action in ("status", "attach"):
             return current
+        if action == "turn-status":
+            return {"sessionId": self.session_id, "turn": self.turn_status(request["turn"])}
         if action == "history":
             return self.history(request)
 
@@ -804,6 +822,19 @@ def exchange(state, request, start=False):
     return answer["result"]
 
 
+def wait_for_turn(state, turn_id, timeout):
+    deadline = time.monotonic() + timeout
+    while True:
+        observed = exchange(state, {"action": "turn-status", "turn": turn_id})
+        if observed["turn"]["status"] != "inProgress":
+            return {**observed, "timedOut": False}
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return {**observed, "timedOut": True}
+        # Poll from this client so the broker can still accept steering and cancellation.
+        time.sleep(min(0.5, remaining))
+
+
 def cli(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("state", type=Path, help="private state directory created with mktemp -d")
@@ -831,6 +862,9 @@ def cli(argv):
     for action in ("status", "attach", "close"):
         commands.add_parser(action)
 
+    wait = commands.add_parser("wait", help="wait for one accepted turn")
+    wait.add_argument("--turn", required=True, help="turn ID returned by start or send")
+    wait.add_argument("--timeout", type=int, choices=range(1, 61), default=45, metavar="1-60")
     history = commands.add_parser("history")
     history.add_argument("--turn", help="turn ID (number) or 'all' to inspect items instead of listing turns")
     history.add_argument("--type", choices=ITEM_TYPES, action="append")
@@ -869,6 +903,10 @@ def cli(argv):
         reader.settings = saved
         reader._load_recorded_turns()
         print(json.dumps(reader.history(request), ensure_ascii=False))
+        return
+
+    if args.action == "wait":
+        print(json.dumps(wait_for_turn(state, args.turn, args.timeout), ensure_ascii=False))
         return
 
     result = exchange(state, request, start=args.action in ("start", "attach"))

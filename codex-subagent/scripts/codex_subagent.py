@@ -220,6 +220,23 @@ class Broker:
                     data.append({"turnId": row["turnId"], **item_summary(item, full=request["full"])})
         return {"data": data, "nextCursor": page.get("nextCursor")}
 
+    def turn_status(self, turn_id):
+        current = self.status()["turn"]
+        if current and current["id"] == turn_id:
+            return current
+        params = {"threadId": self.thread_id, "limit": 25, "itemsView": "notLoaded"}
+        while True:
+            page = self.rpc.call("thread/turns/list", params)
+            for turn in page["data"]:
+                if turn["id"] == turn_id:
+                    summary = turn_summary(turn)
+                    if summary["status"] == "inProgress":
+                        summary["status"] = "unknown"
+                    return summary
+            if not page.get("nextCursor"):
+                raise RuntimeError("Turn ID was not found in this thread")
+            params["cursor"] = page["nextCursor"]
+
     def handle(self, request):
         action = request["action"]
         if action == "start":
@@ -237,6 +254,8 @@ class Broker:
         current = self.status()
         if action in ("status", "attach"):
             return current
+        if action == "turn-status":
+            return {"threadId": self.thread_id, "turn": self.turn_status(request["turn"])}
         if action == "history":
             return self.history(request)
         active = current["turn"] and current["turn"]["status"] == "inProgress"
@@ -333,6 +352,19 @@ def exchange(state, request, start=False):
     return answer["result"]
 
 
+def wait_for_turn(state, turn_id, timeout):
+    deadline = time.monotonic() + timeout
+    while True:
+        observed = exchange(state, {"action": "turn-status", "turn": turn_id})
+        if observed["turn"]["status"] != "inProgress":
+            return {**observed, "timedOut": False}
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return {**observed, "timedOut": True}
+        # Poll from this client so the broker can still accept steering and cancellation.
+        time.sleep(min(0.5, remaining))
+
+
 def cli(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("state", type=Path, help="private state directory created with mktemp -d")
@@ -347,6 +379,9 @@ def cli(argv):
     commands.add_parser("interrupt").add_argument("turn", help="active turn ID from status")
     for action in ("status", "attach", "close"):
         commands.add_parser(action)
+    wait = commands.add_parser("wait", help="wait for one accepted turn")
+    wait.add_argument("--turn", required=True, help="turn ID returned by start or send")
+    wait.add_argument("--timeout", type=int, choices=range(1, 61), default=45, metavar="1-60")
     history = commands.add_parser("history")
     history.add_argument("--turn", help="list items from this turn instead of listing turns")
     history.add_argument("--type", choices=ITEM_TYPES, action="append")
@@ -372,6 +407,10 @@ def cli(argv):
         request["prompt"] = sys.stdin.read()
     if "prompt" in request and not request["prompt"].strip():
         parser.error("prompt must contain text")
+    if args.action == "wait":
+        print(json.dumps(wait_for_turn(state, args.turn, args.timeout), ensure_ascii=False))
+        return
+
     result = exchange(state, request, start=args.action in ("start", "attach"))
     if args.action == "close":
         # Leave time for shutdown before an immediate reattach.

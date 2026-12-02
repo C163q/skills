@@ -25,6 +25,7 @@ Give Codex the objective, relevant file paths or inputs, and the expected result
 | Action | Arguments after `python3 "$ctl" "$state"` |
 | --- | --- |
 | Check current status and recent progress | `status` |
+| Wait for the turn returned by `start` or `send` | `wait --turn "$turn" --timeout 45` |
 | List recent turns | `history --limit 5` |
 | Read selected messages from one turn | `history --turn "$turn" --type agentMessage --query 'parser'` |
 | Read full text of selected messages | `history --turn "$turn" --type agentMessage --full` |
@@ -34,7 +35,11 @@ Give Codex the objective, relevant file paths or inputs, and the expected result
 | Reopen the saved thread after the controller goes offline | `attach` |
 | Shut down the idle controller and keep the saved thread | `close` |
 
+Delegate only the authorized inputs and carry over the task's constraints. The local controller sends model-visible input to Codex's configured model provider. For an excerpt-only task, pass the excerpt and restrict the workspace and tools to the authorized data. A file-write policy alone does not control reads or provider traffic. If a required interactive action cannot be handled by this controller, identify the blocker for the user.
+
 `start` and `send` return without waiting for the model to finish. Work on independent steps and call `status` at natural checkpoints. Use the latest `turn.id` for `steer` or `interrupt`. If steering races with completion, read `status` again and use `send` if the instruction still applies. After interrupting, confirm that `status` shows `interrupted` before starting a follow-up. An interruption leaves earlier file edits and other completed actions in place.
+
+Save `turn.id` from the receipt. Once independent work is finished, run `wait` for that ID. A timeout returns `timedOut: true` and leaves the turn running. Wait again as needed. Treat only `turn.status: completed` as a normal finish and inspect terminal errors, `interrupted`, or `unknown` before deciding what to do. Retrieve the full response with `history --turn "$turn" --type agentMessage --limit 1 --full`, then check it against the requested deliverable before reporting success.
 
 `history` pages newest first. Pass `nextCursor` back with the same scope and filters to inspect older records, even when the current filtered page is empty. `--type` is repeatable and defaults to user and agent messages for a selected turn. Previews are bounded and `--query` searches the selected text before truncation. Use `--full` for a narrow selection. The history is a record of persisted turns and items. Filtering this output only changes what the parent reads. Codex carries its own context forward and may compact older turns.
 

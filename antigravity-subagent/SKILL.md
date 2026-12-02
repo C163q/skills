@@ -25,6 +25,7 @@ Give Antigravity the objective, relevant file paths or inputs, and the expected 
 | Action | Arguments after `python3 "$ctl" "$state"` |
 | --- | --- |
 | Check current status and recent progress | `status` |
+| Wait for the turn returned by `start` or `send` | `wait --turn "$turn" --timeout 45` |
 | List turns (newest first) | `history --limit 5` |
 | Read selected items from one turn (or `all`) | `history --turn "$turn" --type assistant --query 'parser'` |
 | Read full untruncated text of selected items | `history --turn "$turn" --type assistant --full` |
@@ -34,7 +35,11 @@ Give Antigravity the objective, relevant file paths or inputs, and the expected 
 | Reopen the saved session after the controller exits | `attach` |
 | Shut down the idle controller and keep the saved session | `close` |
 
+Delegate only the authorized inputs and carry over the task's constraints. The local controller sends model-visible input to Antigravity's configured model provider. For an excerpt-only task, pass the excerpt and restrict the workspace and tools to the authorized data. A file-write policy alone does not control reads or provider traffic. If a required interactive action cannot be handled by this controller, identify the blocker for the user.
+
 `start` and `send` return immediately without waiting for the turn to finish. Work on independent steps and call `status` at natural checkpoints to inspect live tool calls, plans, and streaming output tails. Use the latest `turn.id` for `steer` or `interrupt`. `steer` injects a message into the active turn without cancelling in-flight tools; if it races with turn completion, read `status` again and use `send` if the instruction still applies. After `interrupt`, confirm `status` shows `cancelled` before calling `send`. Cancellation leaves earlier file edits and completed actions in place.
+
+Save `turn.id` from the receipt. Once independent work is finished, run `wait` for that ID. A timeout returns `timedOut: true` and leaves the turn running. Wait again as needed. Treat only `turn.status: completed` as a normal finish and inspect terminal errors, `cancelled`, or `unknown` before deciding what to do. Retrieve the full response with `history --turn "$turn" --type assistant --limit 1 --full`, then check it against the requested deliverable before reporting success.
 
 `history` reads Antigravity's persisted transcript (`transcript_full.jsonl`, falling back to `transcript.jsonl`) and works both while the controller is running and after `close`. It pages newest first; pass `nextCursor` back with the same scope and filters to inspect older entries. `--turn` accepts a turn number or `all`. `--type` is repeatable (`user`, `assistant`, `thinking`, `tool_call`, `tool_result`, `system`) and defaults to `user` and `assistant`. `--query` searches full untruncated text before preview truncation; reserve `--full` for narrow selections. Filtering only changes what the parent reads; Antigravity carries its own server-side context forward.
 

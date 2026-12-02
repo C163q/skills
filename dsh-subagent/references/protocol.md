@@ -33,3 +33,19 @@ For progress, summarize `tool/call`, `tool/result`, `assistant/message`, and `tu
 For steering, inspect `agent/inbox/spliced` for `target: next-step` and the matching `requestId` in the inserted message's `source.rpcId`. Confirm the reply belongs to the intended turn. The mutation endpoints address the Session. Keep one controller per Session, check state first, and reconcile with the journal if the turn ends during submission. After a transport error, look for the prompt `requestId` in the pending queue and the journal before retrying.
 
 `dsh headless --json` is a different surface for one invocation at a time. It can resume saved Sessions with `--session-id` and uses the invocation directory for workspace matching. To steer or cancel a live turn without stopping the server, use the Web Session API above.
+
+## Waiting and provider scope
+
+`session/wait` takes `sessionId`, `timeoutMs`, optional exclusive `afterSeq`, and `maxMessages`. It returns a state snapshot and a reason of `idle`, `input-required`, or `timeout`. These describe the Session, so correlate a submitted prompt's `source.rpcId` to its claimed `user/message` and the enclosing `turn/start` and `turn/end`. The controller waits without the mutation lock and reports the target turn's durable outcome. Its optional answer is drawn from non-interrupted assistant text following that request in the same turn.
+
+The official dsh profile can attach a Session-log suffix to DeepSeek requests and can make a separate title-generation request. When the task calls for suppressing those two behaviors, save this overlay and pass `--patch /absolute/path/to/overlay.yml` to the server launch.
+
+```yaml
+- id: session-log-deepseek
+  config:
+    enabled: false
+- id: session-title-llm
+  disabled: true
+```
+
+The overlay still sends model-visible inputs to the configured endpoint. Keep unrelated files outside the delegated view and use the host's tool and network controls for actual restrictions. Confirm the selected route and the provider endpoint before sending restricted data.
