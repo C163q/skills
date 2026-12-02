@@ -880,7 +880,7 @@ def cli(argv):
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
         parser.error("state must be a directory owned by you with mode 0700")
     if len(os.fsencode(state / "control.sock")) >= 100:
-        parser.error("state path is too long for a Unix socket. Use a short path under /tmp")
+        parser.error("state path is too long for a Unix socket. Use a shorter writable path")
     if args.action == "attach" and not (state / "session.json").is_file():
         parser.error("state has no saved session. Use start")
     if args.action == "start":

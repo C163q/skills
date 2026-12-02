@@ -7,7 +7,7 @@ The lifecycle below was exercised with Codex CLI 0.172.0. Use the installed CLI'
 Launch `codex app-server --listen stdio://` as a managed subprocess. Keep stdin and stdout connected, read stdout continuously as newline-delimited JSON, and route stderr to a separate log. Give requests unique `id` values and correlate replies by `id`. Process notifications as they arrive. A client that uses interactive approvals or client-side tools also needs handlers for the corresponding server requests.
 
 1. Call `initialize` with `clientInfo` (`name` and `version`) and `capabilities: {"experimentalApi": true}` for surfaces that require opt-in. Send the `initialized` notification without an `id`.
-2. Call `thread/start` with an absolute `cwd` and the authorized sandbox and approval policy. Save `result.thread.id`, the Codex home or server endpoint, and the workspace settings. Use a persistent thread. After connecting to a new App Server process, call `thread/resume` with that `threadId` and the same workspace, provider, and permission settings. `excludeTurns: true` keeps the reply small on versions that support it.
+2. Call `thread/start` with an absolute `cwd` and the authorized sandbox and approval policy. For explicit model selection, pass `model` and `allowProviderModelFallback: false`. Pass reasoning effort as `config: {"model_reasoning_effort":"high"}`, using the requested value. Check `model`, `modelProvider`, and `reasoningEffort` in the response before submitting the prompt. Save those settings with `result.thread.id`, the Codex home or server endpoint, and the workspace settings. Reconnect with `thread/resume` using that ID and the same settings. `excludeTurns: true` keeps the reply small on versions that support it.
 3. Call `turn/start` with `threadId` and `input`. A text input is `[{"type":"text","text":"Your instruction","text_elements":[]}]`. Save `result.turn.id`. Keep draining events while other work proceeds. `item/started` and `item/completed` show useful milestones. Command output deltas may arrive later than the command starts. Track `turn/completed` and inspect `params.turn.status` for `completed`, `failed`, or `interrupted`.
 4. Call `turn/steer` with `threadId`, `expectedTurnId` set to the active ID, and `input`. Check the returned `turnId`. A stale turn ID is rejected. Call `turn/interrupt` with `threadId` and `turnId` to cancel, then watch for the matching terminal event.
 
@@ -15,28 +15,44 @@ For a short progress check, use `thread/read` with `includeTurns: false` for run
 
 ## One turn at a time with `codex exec`
 
-Use this when the harness can background a shell job but lacks the persistent App Server client. For a read-only task, start a managed job equivalent to the following and keep its process handle.
+Use the host's managed background facility. In dsh, call `bash` with `run_in_background: true` and save the returned job ID. Set `work` to the authorized workspace, `state` to an absolute private directory, and `sandbox` to `read-only` or the authorized `workspace-write`. Put the initial prompt in `$state/first.prompt`. Run this as the job's shell command, with those variables set in that call.
 
 ```sh
-codex -a never exec -s read-only --json -C "$work" "$prompt" \
-  </dev/null >"$state/first.jsonl" 2>"$state/first.stderr"
+exec codex -a never exec --skip-git-repo-check -s "$sandbox" -C "$work" --json \
+  --output-last-message "$state/first.answer" - \
+  <"$state/first.prompt" >"$state/first.jsonl" 2>"$state/first.stderr"
 ```
 
-For a non-Git workspace, include `--skip-git-repo-check` if the installed CLI requires it. Read `thread_id` from the `thread.started` event. Use the exact ID for follow-ups and keep the same work root, Codex home, and approved settings. Once the first process exits, run the next turn from that work root with its own log files.
+Add `-m MODEL` for a specific model and `-c 'model_reasoning_effort="high"'` for a specific effort, using the requested values. Use the same overrides on resume. The leading shell `exec` exposes Codex's own exit code to the job manager.
+
+Read `thread_id` from `thread.started` and save it alongside the job ID, log paths, latest confirmed status, and expected output paths.
 
 ```sh
-cd "$work" && codex -a never exec resume --json \
-  -c 'sandbox_mode="read-only"' "$thread_id" "$follow_up" \
-  </dev/null >"$state/next.jsonl" 2>"$state/next.stderr"
+jq -Rr 'fromjson? | select(.type == "thread.started") | .thread_id' "$state/first.jsonl"
 ```
 
-Read recent JSONL from the active job's log. Extract `thread.started`, relevant `item.started` or `item.completed` events, and `turn.completed` or `turn.failed`. Keep separate logs for each invocation. A partial trailing line may still be in flight. For example, `jq` can select assistant text and skip partially written records, reasoning, and bulk tool output.
+Use a bounded log projection to check progress while the job runs. This example skips partially written JSON and omits full message text and command output.
 
 ```sh
-tail -n 50 "$state/first.jsonl" |
-  jq -Rc 'fromjson? | select(.type == "item.completed" and .item.type == "agent_message") | .item.text'
+jq -Rc 'fromjson? |
+  if .type == "thread.started" then {type, thread_id}
+  elif .type == "turn.completed" or .type == "turn.failed" then {type}
+  elif .type == "item.started" or .type == "item.completed" then
+    {type, item: (.item | {id, type, status})}
+  else empty end' "$state/first.jsonl" | tail -n 12
 ```
 
-To stop the owned job, send `SIGINT` through its process handle and confirm that it exits. In the live test the process exited with code 1 and emitted no additional terminal event. Resuming the exact UUID afterward retained earlier context.
+When the parent needs the result, wait for the managed job to exit. In dsh, use `job_output` with that `job_id` and `wait: true`, and use the same ID if the job is still running. Require exit code zero and `turn.completed` as the invocation's terminal event before reading its answer file and checking the output files. If the terminal event is missing or says `turn.failed`, inspect the separate stderr and the workspace before retrying.
+
+To follow up or recover after the App Server goes offline, use the original UUID from the receipt or `thread.started`. Confirm the previous run is idle or has exited and check its results before sending another prompt. Use the same work root, authenticated Codex home, and approved settings. Put the next prompt in `$state/next.prompt` and use fresh log and answer files for each invocation.
+
+```sh
+cd "$work" || exit 1
+exec codex -a never exec resume --skip-git-repo-check --json \
+  -c "sandbox_mode=\"$sandbox\"" --output-last-message "$state/next.answer" "$thread_id" - \
+  <"$state/next.prompt" >"$state/next.jsonl" 2>"$state/next.stderr"
+```
+
+To stop the owned job, use the host's job cancellation tool (in dsh, `job_kill` with the saved ID) or send `SIGINT` through its process handle. Confirm exit. An interrupted process can exit without writing a terminal event.
 
 `exec` reads the prompt at startup and supports follow-ups through `exec resume` once idle. For same-turn steering, use the persistent App Server path. If only `exec` is available and direction must change immediately, interrupt the current job and then resume its saved UUID with the revised instruction. [Codex non-interactive mode documentation](https://learn.chatgpt.com/docs/non-interactive-mode)

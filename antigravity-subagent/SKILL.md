@@ -12,11 +12,12 @@ Use the actual Antigravity CLI (`agy`) as the subagent. Only delegate when the u
 
 Check `agy --version` and `agy models` to confirm the CLI is installed and signed in. The controller uses `agy acp --stdio`, Python 3.8+, and a local Unix socket. It runs a private Antigravity ACP server with a persistent session and keeps the connection open between shell calls. The host must let that background process continue running. Use the [protocol or CLI fallback](references/protocol.md) if the host already provides a persistent transport or cannot run the controller.
 
-Resolve `ctl` from this skill's directory and create a private `0700` state directory for each delegation. Keep its path and the returned `sessionId` in the parent session's state.
+Resolve `ctl` from this skill's directory. Choose a short, writable `state_parent` whose contents persist across tool calls. Create a separate private `0700` state directory for each delegation.
 
 ```sh
 ctl=/absolute/path/to/antigravity-subagent/scripts/antigravity_subagent.py
-state=$(mktemp -d /tmp/agy-agent.XXXXXX)
+state_parent=$PWD
+state=$(mktemp -d "$state_parent/agy-agent.XXXXXX") || exit 1
 python3 "$ctl" "$state" start --cwd "$PWD" 'Review the parser changes and report findings with file paths.'
 ```
 
@@ -39,7 +40,7 @@ Delegate only the authorized inputs and carry over the task's constraints. The l
 
 `start` and `send` return immediately without waiting for the turn to finish. Work on independent steps and call `status` at natural checkpoints to inspect live tool calls, plans, and streaming output tails. Use the latest `turn.id` for `steer` or `interrupt`. `steer` injects a message into the active turn without cancelling in-flight tools; if it races with turn completion, read `status` again and use `send` if the instruction still applies. After `interrupt`, confirm `status` shows `cancelled` before calling `send`. Cancellation leaves earlier file edits and completed actions in place.
 
-Save `turn.id` from the receipt. Once independent work is finished, run `wait` for that ID. A timeout returns `timedOut: true` and leaves the turn running. Wait again as needed. Treat only `turn.status: completed` as a normal finish and inspect terminal errors, `cancelled`, or `unknown` before deciding what to do. Retrieve the full response with `history --turn "$turn" --type assistant --limit 1 --full`, then check it against the requested deliverable before reporting success.
+Keep the state path, `sessionId`, `turn.id`, latest confirmed status, and expected output paths in the parent session's notes or compaction summary. Once independent work is finished, run `wait` for that turn ID. A timeout returns `timedOut: true` and leaves the turn running. Wait again as needed. Treat only `turn.status: completed` as a normal finish and inspect terminal errors, `cancelled`, or `unknown` before deciding what to do. Retrieve the full response with `history --turn "$turn" --type assistant --limit 1 --full`, then check it against the requested deliverable before reporting success.
 
 `history` reads Antigravity's persisted transcript (`transcript_full.jsonl`, falling back to `transcript.jsonl`) and works both while the controller is running and after `close`. It pages newest first; pass `nextCursor` back with the same scope and filters to inspect older entries. `--turn` accepts a turn number or `all`. `--type` is repeatable (`user`, `assistant`, `thinking`, `tool_call`, `tool_result`, `system`) and defaults to `user` and `assistant`. `--query` searches full untruncated text before preview truncation; reserve `--full` for narrow selections. Filtering only changes what the parent reads; Antigravity carries its own server-side context forward.
 

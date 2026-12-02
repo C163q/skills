@@ -16,10 +16,13 @@ Use `dsh`, a configured provider credential, Python 3.9+, and a POSIX host that 
 
 Resolve `ctl` from this skill's directory and set `work` to the authorized workspace. Use an authorized, configured `DSH_HOME`. A dedicated home avoids changing a shared default model when selecting an explicit route. Keep the state directory, DSH home, and owned process handle for follow-ups.
 
+Choose a writable `state_parent` whose contents persist across tool calls. Create a separate private state directory for each delegation.
+
 ```sh
 ctl=/absolute/path/to/dsh-subagent/scripts/dsh_subagent.py
 work=$PWD
-state=$(mktemp -d /tmp/dsh-agent.XXXXXX)
+state_parent=$work
+state=$(mktemp -d "$state_parent/dsh-agent.XXXXXX") || exit 1
 umask 077
 DSH_PERMISSION_MODE=read-only dsh web --host 127.0.0.1 --port 0 --no-open \
   </dev/null >"$state/web.log" 2>&1 &
@@ -39,7 +42,7 @@ Omit model flags to use the profile default. For DeepSeek V4.1 Flash on the offi
 
 ## Follow the requested work
 
-`start` and `send` return admission receipts. Save `sessionId` and `requestId`. Work on independent steps while dsh runs, then wait for that request in bounded calls. A timeout leaves the turn running. If `wait` reports `input-required`, handle the concrete approval or question in an authorized dsh client attached to that server, or tell the user what is blocking progress. The Python controller does not answer interactive requests. After a normal completion, retrieve the full same-turn answer and verify it against the original task.
+`start` and `send` return admission receipts. Keep the state path, DSH home, `sessionId`, `requestId`, latest confirmed status, and expected output paths in the parent session's notes or compaction summary. Work on independent steps while dsh runs, then wait for that request in bounded calls. A timeout leaves the turn running. If `wait` reports `input-required`, handle the concrete approval or question in an authorized dsh client attached to that server, or tell the user what is blocking progress. The Python controller does not answer interactive requests. After a normal completion, retrieve the full same-turn answer and verify it against the original task.
 
 | Action | Arguments after `python3 "$ctl" "$state"` |
 | --- | --- |

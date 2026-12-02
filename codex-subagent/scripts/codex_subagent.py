@@ -20,6 +20,7 @@ import time
 TIMEOUT = 45
 ITEM_TYPES = ("userMessage", "agentMessage", "plan", "commandExecution",
               "fileChange", "mcpToolCall", "contextCompaction")
+CONFIGURATION_FIELDS = ("model", "modelProvider", "reasoningEffort")
 
 
 def preview(text):
@@ -54,6 +55,22 @@ def text_input(text):
 
 def codex_home():
     return str(Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").resolve())
+
+
+def configuration_params(configuration):
+    params = {key: configuration[key] for key in ("model", "modelProvider")
+              if configuration.get(key) is not None}
+    if configuration.get("reasoningEffort") is not None:
+        params["config"] = {"model_reasoning_effort": configuration["reasoningEffort"]}
+    return params
+
+
+def confirmed_configuration(response, expected):
+    configuration = {key: response.get(key) for key in CONFIGURATION_FIELDS}
+    for key, value in expected.items():
+        if value is not None and configuration[key] != value:
+            raise RuntimeError(f"Codex reported {key}={configuration[key]!r}, expected {value!r}")
+    return configuration
 
 
 class AppServer:
@@ -129,6 +146,7 @@ class Broker:
     def __init__(self, state):
         self.record_path = state / "thread.json"
         self.thread_id = None
+        self.configuration = None
         self.turn = None
         self.progress = OrderedDict()
         self.events_lock = threading.Lock()
@@ -145,10 +163,13 @@ class Broker:
             if saved["codexHome"] != codex_home():
                 raise RuntimeError("Attach using the same CODEX_HOME as the original session")
             self.thread_id = saved["threadId"]
+            expected = saved.get("configuration", {})
             resumed = self.rpc.call("thread/resume", {
                 "threadId": self.thread_id, "cwd": saved["cwd"], "sandbox": saved["sandbox"],
                 "approvalPolicy": "never", "excludeTurns": True,
+                **configuration_params(expected),
             })
+            self.configuration = confirmed_configuration(resumed, expected)
             page = self.rpc.call("thread/turns/list", {
                 "threadId": self.thread_id, "limit": 1, "itemsView": "notLoaded",
             })
@@ -189,7 +210,7 @@ class Broker:
 
     def status(self):
         with self.events_lock:
-            return {"threadId": self.thread_id, "turn": self.turn,
+            return {"threadId": self.thread_id, "configuration": self.configuration, "turn": self.turn,
                     "progress": list(self.progress.values())}
 
     def start_turn(self, prompt):
@@ -200,7 +221,7 @@ class Broker:
             if not self.turn or self.turn["id"] != turn["id"]:
                 self.progress.clear()
                 self.turn = turn
-        return {"threadId": self.thread_id, "turn": turn}
+        return {"threadId": self.thread_id, "configuration": self.configuration, "turn": turn}
 
     def history(self, request):
         params = {"threadId": self.thread_id, "limit": request["limit"], "sortDirection": "desc"}
@@ -243,11 +264,21 @@ class Broker:
             if self.thread_id:
                 raise RuntimeError("This directory already has a thread. Use status, attach, or send")
             settings = {"cwd": request["cwd"], "sandbox": request["sandbox"], "approvalPolicy": "never"}
-            response = self.rpc.call("thread/start", settings)
-            self.thread_id = response["thread"]["id"]
+            expected = {"model": request.get("model"), "reasoningEffort": request.get("effort")}
+            configuration_overrides = configuration_params(expected)
+            if expected["model"] is not None:
+                configuration_overrides["allowProviderModelFallback"] = False
+            response = self.rpc.call("thread/start", {**settings, **configuration_overrides})
+            configuration = confirmed_configuration(response, expected)
+            thread_id = response["thread"]["id"]
             tmp = self.record_path.with_suffix(".tmp")
-            tmp.write_text(json.dumps({**settings, "threadId": self.thread_id, "codexHome": codex_home()}))
+            tmp.write_text(json.dumps({
+                **settings, "threadId": thread_id, "codexHome": codex_home(),
+                "configuration": configuration,
+            }))
             tmp.replace(self.record_path)
+            self.thread_id = thread_id
+            self.configuration = configuration
             return self.start_turn(request["prompt"])
         if not self.thread_id:
             raise RuntimeError("No thread yet. Use start")
@@ -372,6 +403,8 @@ def cli(argv):
     start = commands.add_parser("start")
     start.add_argument("--cwd", type=Path, default=Path.cwd())
     start.add_argument("--sandbox", choices=("read-only", "workspace-write"), default="read-only")
+    start.add_argument("--model", help="Codex model ID to require for this thread")
+    start.add_argument("--effort", help="reasoning effort value supported by the selected model")
     steer = commands.add_parser("steer")
     steer.add_argument("turn", help="expected active turn ID from status")
     for command in (start, commands.add_parser("send"), steer):
@@ -396,7 +429,7 @@ def cli(argv):
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
         parser.error("state must be a directory owned by you with mode 0700")
     if len(os.fsencode(state / "control.sock")) >= 100:
-        parser.error("state path is too long for a Unix socket. Use a short path under /tmp")
+        parser.error("state path is too long for a Unix socket. Use a shorter writable path")
     if args.action == "attach" and not (state / "thread.json").is_file():
         parser.error("state has no saved thread. Use start")
     if args.action == "start":
