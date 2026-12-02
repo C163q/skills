@@ -1,0 +1,35 @@
+# DeepSeek Harness Web Session API
+
+Verified with `dsh` 0.2.3-alpha.2, local source revision `4b399c39a6`, and DeepSeek V4.1 Flash (`deepseek-official/deepseek-flash`). The controller uses the Web profile because its Session API provides history, steering and cancellation while the server and other Sessions continue running. Use `dsh --version` and the installed `dsh web --help` when checking another version. A launcher wrapper can change its own working directory. Passing the task directory to `session/create` makes the Session workspace explicit.
+
+## Authentication and requests
+
+Launch an owned Web server bound to `127.0.0.1`, with `--port 0 --no-open` and a private startup log. The `dsh web:` line supplies the chosen port and an owner token. Send `GET /connect?token=<url-encoded-token>&interactions=none` without following redirects. On HTTP 302, retain the returned `Set-Cookie` name and value. Send it as `Cookie` to the same server. This unary client does not open a WebSocket. The token and Cookie grant local owner access. Keep them in private files and out of tool output.
+
+Post each method to `/api/<namespace>/<method>` as `application/json`. Give it a fresh envelope `rpcId`. The single business parameter in these calls is `args.request`.
+
+```json
+{
+  "type": "client-request",
+  "rpcId": "unique-envelope-id",
+  "method": "session/state",
+  "payload": {"args": {"request": {"sessionId": "session-…"}}}
+}
+```
+
+Check the HTTP status, the matching envelope `rpcId`, and `result.ok`. Read the response in `result.value`.
+
+| Method | Request and result |
+| --- | --- |
+| `session/create` | Pass absolute `cwd`. Save the returned `sessionId`. |
+| `session/selectModel` | Pass `sessionId`, `provider`, and `model` when selecting an explicit route. Check `selected`. |
+| `session/prompt` | Pass `sessionId`, `mode`, a unique prompt `requestId`, and `content: [{"type":"text","text":"…"}]`. `mode: "queue"` admits the next turn. `mode: "steer"` targets the next step and may start a turn on an idle Session. `accepted` is an admission receipt. |
+| `session/state` | Pass `sessionId`. `active` indicates the Agent is loaded and `running` indicates execution. `queue` includes still-pending entries and `pendingInput` identifies interactive blockers. `cursor` is the observed log cut. |
+| `session/events` | Pass `address: {"kind":"session","sessionId":"…"}` and a small `maxMessages`. Each event is in `records[].event`. Optional `throughSeq` pins the inclusive cut. Use the first raw event sequence as the next exclusive `beforeSeq` when `hasMore` is true. These reads leave stored Sessions cold. |
+| `session/cancel` | Pass `sessionId`. `accepted` acknowledges the request to cancel the current turn. The endpoint retains queued input. |
+
+For progress, summarize `tool/call`, `tool/result`, `assistant/message`, and `turn/end`. The history API reports committed records. While a model is streaming or a tool is still running, the live state can advance before a new history record appears. Retain assistant `text` blocks and direct user messages with `source.kind: user` for transcript views. Leave reasoning, the runtime's injected context, and bulk tool output out of the parent context unless a specific artifact is needed.
+
+For steering, inspect `agent/inbox/spliced` for `target: next-step` and the matching `requestId` in the inserted message's `source.rpcId`. Confirm the reply belongs to the intended turn. The mutation endpoints address the Session. Keep one controller per Session, check state first, and reconcile with the journal if the turn ends during submission. After a transport error, look for the prompt `requestId` in the pending queue and the journal before retrying.
+
+`dsh headless --json` is a different surface for one invocation at a time. It can resume saved Sessions with `--session-id` and uses the invocation directory for workspace matching. To steer or cancel a live turn without stopping the server, use the Web Session API above.

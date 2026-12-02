@@ -1,0 +1,41 @@
+---
+name: antigravity-subagent
+description: Use only when the user explicitly asks to delegate work to Antigravity (agy), manage an existing delegated Antigravity session, or invokes the antigravity-subagent skill.
+disable-model-invocation: true
+---
+
+# Antigravity subagent
+
+Use the actual Antigravity CLI (`agy`) as the subagent. Only delegate when the user explicitly requests Antigravity (for example, "Use Antigravity to review this patch"). Keep ownership of the overall task and verify Antigravity's results before reporting them.
+
+## Run from any shell-capable harness
+
+Check `agy --version` and `agy models` to confirm the CLI is installed and signed in. The controller uses `agy acp --stdio`, Python 3.8+, and a local Unix socket. It runs a private Antigravity ACP server with a persistent session and keeps the connection open between shell calls. The host must let that background process continue running. Use the [protocol or CLI fallback](references/protocol.md) if the host already provides a persistent transport or cannot run the controller.
+
+Resolve `ctl` from this skill's directory and create a private `0700` state directory for each delegation. Keep its path and the returned `sessionId` in the parent session's state.
+
+```sh
+ctl=/absolute/path/to/antigravity-subagent/scripts/antigravity_subagent.py
+state=$(mktemp -d /tmp/agy-agent.XXXXXX)
+python3 "$ctl" "$state" start --cwd "$PWD" 'Review the parser changes and report findings with file paths.'
+```
+
+Give Antigravity the objective, relevant file paths or inputs, and the expected output. The default is `--mode plan` with `--sandbox` enabled and any `session/request_permission` prompt rejected. Note that `plan` is prompt-level read-only guidance rather than a kernel-level read-only mount; `--sandbox` enforces terminal sandbox restrictions. Pass `--mode accept-edits` or `--mode auto` when editing is part of the delegated task, and pass `--dangerously-skip-permissions` only when unattended approval of elevated actions is authorized. Optional flags on `start` include `--model <id>` (from `agy models`), `--effort <low|medium|high|xhigh>`, and repeatable `--add-dir <path>`. For a multiline prompt, pass `-` as the prompt and supply text on stdin.
+
+| Action | Arguments after `python3 "$ctl" "$state"` |
+| --- | --- |
+| Check current status and recent progress | `status` |
+| List turns (newest first) | `history --limit 5` |
+| Read selected items from one turn (or `all`) | `history --turn "$turn" --type assistant --query 'parser'` |
+| Read full untruncated text of selected items | `history --turn "$turn" --type assistant --full` |
+| Start a follow-up in the same session when idle | `send 'Check the edge case in the previous finding.'` |
+| Inject a message into the running turn | `steer "$turn" 'Focus on malformed input first.'` |
+| Cancel the running turn | `interrupt "$turn"` |
+| Reopen the saved session after the controller exits | `attach` |
+| Shut down the idle controller and keep the saved session | `close` |
+
+`start` and `send` return immediately without waiting for the turn to finish. Work on independent steps and call `status` at natural checkpoints to inspect live tool calls, plans, and streaming output tails. Use the latest `turn.id` for `steer` or `interrupt`. `steer` injects a message into the active turn without cancelling in-flight tools; if it races with turn completion, read `status` again and use `send` if the instruction still applies. After `interrupt`, confirm `status` shows `cancelled` before calling `send`. Cancellation leaves earlier file edits and completed actions in place.
+
+`history` reads Antigravity's persisted transcript (`transcript_full.jsonl`, falling back to `transcript.jsonl`) and works both while the controller is running and after `close`. It pages newest first; pass `nextCursor` back with the same scope and filters to inspect older entries. `--turn` accepts a turn number or `all`. `--type` is repeatable (`user`, `assistant`, `thinking`, `tool_call`, `tool_result`, `system`) and defaults to `user` and `assistant`. `--query` searches full untruncated text before preview truncation; reserve `--full` for narrow selections. Filtering only changes what the parent reads; Antigravity carries its own server-side context forward.
+
+Use one controller per session. If the controller exits, inspect `broker.log` and run `attach` with the same state directory to resume via `session/resume` and reapply saved mode, model, and effort. A post-attach status of `unknown` means the previous run ended while a turn was in progress; inspect `status` and `history` before retrying. Before ending the parent task, collect the final result and run `close` on the idle controller, unless the user wants Antigravity to keep running.

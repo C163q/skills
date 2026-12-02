@@ -1,0 +1,74 @@
+# Direct ACP and CLI fallback
+
+The lifecycle below was verified against Antigravity CLI (`agy`) 1.5.21. Run `agy --help`, `agy help acp`, and `agy models` to check an unfamiliar version. ACP `sessionId` and CLI `--conversation` use the same conversation UUID and are interchangeable.
+
+## Direct ACP over a persistent stdio transport
+
+Launch `agy acp --stdio --sandbox` (adding `--add-dir <path>` or `--dangerously-skip-permissions` only when authorized) as a managed subprocess. Keep stdin and stdout open, read stdout continuously as newline-delimited JSON-RPC 2.0, and send stderr to a separate log. Handle server-to-client `session/request_permission` requests by selecting an `allow_*` or `reject_*` `optionId` (or `{"outcome": {"outcome": "cancelled"}}`).
+
+1. Call `initialize` with `{"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "...", "version": "..."}}`.
+2. Call `session/new` with `{"cwd": "/abs/path", "mcpServers": []}`. Save `result.sessionId`, `cwd`, and requested `mode`/`model`/`thought_level`. Apply mode with `session/set_mode` (`{"sessionId", "modeId"}` where `modeId` is `plan`, `default`, `accept-edits`, or `auto`), and apply model or effort with `session/set_config_option` (`configId: "model"` or `"thought_level"`).
+3. To reconnect from a new `agy acp` process without replaying history notifications, call `session/resume` with `{"sessionId", "cwd", "mcpServers": []}` (use `session/load` only if you intentionally want prior `user_message_chunk` / `agent_message_chunk` replay). Reapply `mode`, `model`, and `thought_level` after `session/resume`, because a resumed session reverts to user defaults unless reconfigured.
+4. Start a turn with `session/prompt`: `{"sessionId", "prompt": [{"type": "text", "text": "..."}]}`. Keep draining `session/update` notifications (`tool_call`, `tool_call_update`, `plan`, `agent_thought_chunk`, `agent_message_chunk`, `session_info_update`, `usage_update`) until the response arrives with `result.stopReason` (`"end_turn"` or `"cancelled"`).
+5. **Mid-turn steering**: sending another `session/prompt` on the same `sessionId` while a turn is active injects the new user message immediately without cancelling in-flight tools. The ACP server resolves the earlier `session/prompt` request immediately with `stopReason: "end_turn"` and hands turn completion ownership to the new request ID. Track the latest in-flight prompt request ID and ignore superseded handoff responses.
+6. **Cancellation**: send the JSON-RPC notification `{"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": "..."}}` (no `id`). The active `session/prompt` (including after prior steers) resolves promptly with `stopReason: "cancelled"`, leaving the session warm for follow-ups. Call `session/close` before exiting when idle.
+
+## Headless `agy` CLI fallback
+
+Use this when the harness can run background shell jobs but cannot maintain an ACP controller.
+
+**Flag parsing gotcha:** `-p` / `--print` consumes the immediately following token as the prompt string. Always attach the prompt with `-p='...'` or place `-p '...'` after all other flags.
+
+### One turn at a time with `agy --output-format stream-json`
+
+Start a managed background job and keep its PID and separate log files per turn:
+
+```sh
+agy --output-format stream-json --sandbox --mode plan -p='Review the parser changes.' \
+  </dev/null >"$state/turn1.jsonl" 2>"$state/turn1.stderr"
+```
+
+Read `conversation_id` from the `init` or `result` NDJSON event. Once the process exits, continue the exact same context with `--conversation`:
+
+```sh
+agy --conversation "$conv_id" --output-format stream-json --sandbox --mode plan \
+  -p='Check the edge case in your first finding.' \
+  </dev/null >"$state/turn2.jsonl" 2>"$state/turn2.stderr"
+```
+
+Inspect active progress by tailing the turn's JSONL log (skipping partial trailing lines):
+
+```sh
+tail -n 50 "$state/turn1.jsonl" |
+  jq -Rc 'fromjson? | select(.event == "step_update") | .step_update | {step: .step_index, type: .step_type, state, tool: .tool_name, delta: .text_delta}'
+```
+
+To interrupt a running `agy -p` job, send `SIGINT` to its process and wait for exit (it exits non-zero). Resuming the saved `conversation_id` with `--conversation` afterward preserves earlier context.
+
+### Warm multi-turn pipe with `--input-format stream-json`
+
+```sh
+agy --input-format stream-json --output-format stream-json --sandbox --mode plan -p=''
+```
+
+Write one NDJSON object per line to stdin:
+
+```json
+{"event": "user", "message": {"content": "First prompt"}}
+```
+
+Note that `--input-format stream-json` queues subsequent stdin lines until the current turn finishes; it does **not** inject mid-turn. Use ACP (`agy acp`) for true mid-turn steering, or interrupt and `--conversation`-resume when only `agy -p` is available.
+
+## Inspecting and filtering saved transcripts
+
+Both `agy acp` and `agy -p` persist every step continuously to:
+
+- Compact transcript: `~/.gemini/antigravity-cli/brain/<conversation-id>/.system_generated/logs/transcript.jsonl`
+- Full untruncated transcript (1-to-1 line aligned): `~/.gemini/antigravity-cli/brain/<conversation-id>/.system_generated/logs/transcript_full.jsonl`
+
+Step types are `USER_INPUT`, `PLANNER_RESPONSE` (with `content`, `thinking`, and/or `tool_calls`), `GENERIC` (tool results), and `SYSTEM_MESSAGE`. Filter locally with `jq` before bringing text into the parent context, for example to read only assistant replies matching a keyword:
+
+```sh
+jq -r 'select(.type == "PLANNER_RESPONSE" and (.content // "" | test("parser"; "i"))) | {step: .step_index, content}' \
+  "$HOME/.gemini/antigravity-cli/brain/$conv_id/.system_generated/logs/transcript_full.jsonl"
+```
