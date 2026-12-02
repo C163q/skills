@@ -51,15 +51,15 @@ With the actual behavior and what the caller needs to do:
 
 > The client does not automatically retry a timed-out submission. A timeout can happen after the server has already accepted the request. Check status with the operation ID before resubmitting; if no ID came back, confirm whether the server accepted it first.
 
-Keep test logs and progress notes in the task record or delivery summary; create a new record only when the project requires one or follow-up work needs it.
+Keep check results and progress notes in the task record or delivery summary; create a new record only when the project requires one or follow-up work needs it.
 
 ## Use clear language
 
-Use plain, precise words and the project's established names consistently. Explain unfamiliar terms where readers need them, tie concepts to real code identifiers, and spell out abbreviations on first use. Coin a new term only when existing names do not fit, and define it immediately.
+Use plain, precise words and the project's established names consistently. Explain unfamiliar terms where readers need them, and tie concepts to real code identifiers. Use abbreviations only when they help readers, and spell them out on first use. Coin a new term only when existing names do not fit, and define it immediately.
 
 Define concepts by what they mean, when they apply, and how to use them. Describe required actions directly.
 
-Add "not X, but Y" clarifications only for real confusion (a user question, an observed mistake, or a past incident). Do not invent misunderstandings just to argue against them.
+Add "do not confuse X with Y" or "not X, but Y" disclaimers only when readers have actually run into that confusion (a question showing the mix-up, an observed mistake, or a past incident). Do not invent misunderstandings just to argue against them.
 
 State real limits, unsupported cases, and failure conditions plainly; negative phrasing is fine when it states a restriction directly. Compare real alternatives when the reader has to choose.
 
@@ -70,9 +70,9 @@ When code changes, trace what changed in behavior, contracts, config, compatibil
 1. Find the main explanation and all affected mentions. Search for related concepts, old and new identifiers, removed options, and old behavior. Follow links into overview pages, examples, tables, and caveats.
 2. Update current docs in the same change. Fix or remove stale summaries alongside the main definition, keep unique constraints when moving or merging text, and repair incoming links.
 3. When code conflicts with an accepted requirement, keep the requirement and report the conflict under project rules. Never rewrite intended behavior to match a bug. If you cannot tell which side is right, say what remains unconfirmed.
-4. Re-read the full sections you touched so the explanation stays coherent and no contradictory old guidance remains.
+4. Re-read the full sections you touched so the explanation stays coherent and no contradictory old guidance remains elsewhere.
 
-Skip doc edits for pure internal refactors when documented behavior is unchanged. Leave historical task records tied to their original state, and pull still-relevant conclusions into current guides when needed.
+Skip doc edits for internal refactors when existing docs and code references remain accurate. Leave historical task records tied to their original state, and pull still-relevant conclusions into current guides when needed.
 
 ## Fix recurring drift
 
@@ -88,14 +88,15 @@ Keep structural cleanup within the current task's scope.
 
 ## Check your claims
 
-Match your checks to what changed: links and file paths, runnable examples, config validation, regenerated reference output, or tests covering documented behavior.
+Match your checks to what changed: links and file paths, runnable examples, config validation, comparing regenerated reference output, or tests covering documented behavior.
 
 Before finishing, check:
 
 - Can a reader act without the chat history?
-- Are unfamiliar terms defined, and are any "not X, but Y" notes backed by real confusion?
+- Are unfamiliar terms defined, and are any "don't confuse this with..." disclaimers backed by real confusion?
 - Are current behavior, unbuilt requirements, and open questions clearly separated?
 - Are affected definitions, summaries, examples, and links updated together?
-- Are progress notes and test logs kept out of current guides?
+- Are progress notes and check results kept out of current guides?
+- Have you checked the changed claims against actual code or runs, and noted anything left unconfirmed?
 
 A passing link check or a recent edit date does not prove accuracy. In your reply, state plainly what changed, what you checked, and anything left unconfirmed or conflicting with the code.
