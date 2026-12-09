@@ -42,7 +42,7 @@ Omit model flags to use the profile default. For DeepSeek V4.1 Flash on the offi
 
 ## Follow the requested work
 
-`start` and `send` return admission receipts. Keep the state path, DSH home, `sessionId`, `requestId`, latest confirmed status, and expected output paths in the parent session's notes or compaction summary. Work on independent steps while dsh runs, then wait for that request in bounded calls. A timeout leaves the turn running. If `wait` reports `input-required`, handle the concrete approval or question in an authorized dsh client attached to that server, or tell the user what is blocking progress. The Python controller does not answer interactive requests. After a normal completion, retrieve the full same-turn answer and verify it against the original task.
+`start` and `send` return admission receipts. Keep the state path, DSH home, `sessionId`, `requestId`, latest confirmed status, and expected output paths in the parent session's notes or compaction summary. Work on independent steps while dsh runs, then wait for that request. `--timeout` takes positive whole seconds and defaults to 45. For a longer wait such as `--timeout 600`, use a managed background job if the host's foreground timeout is shorter. A timeout leaves the turn running. If `wait` reports `input-required`, handle the concrete approval or question in an authorized dsh client attached to that server, or tell the user what is blocking progress. The Python controller does not answer interactive requests. After a normal completion, retrieve the full same-turn answer and verify it against the original task.
 
 | Action | Arguments after `python3 "$ctl" "$state"` |
 | --- | --- |

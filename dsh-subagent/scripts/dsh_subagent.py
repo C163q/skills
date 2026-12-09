@@ -15,6 +15,8 @@ from uuid import uuid4
 
 KINDS = ("user", "assistant", "tool", "turn", "inbox", "route")
 TURN_EVENTS = {"turn/start", "step/start", "assistant/message", "step/end", "turn/end"}
+NS_PER_SECOND = 1_000_000_000
+HTTP_WAIT_SECONDS = 60
 
 
 class Client:
@@ -206,7 +208,8 @@ def request_turn(client, session, request_id, cursor):
 
 
 def wait_for_request(client, session, request_id, timeout, full):
-    deadline = time.monotonic() + timeout
+    deadline = time.monotonic_ns() + timeout * NS_PER_SECOND
+    max_observation_ns = HTTP_WAIT_SECONDS * NS_PER_SECOND
     state = client.state(session)
     observed_cursor = None
     while True:
@@ -224,13 +227,13 @@ def wait_for_request(client, session, request_id, timeout, full):
             return {**result, "reason": "not-found"}
         if state["pendingInput"]:
             return {**result, "reason": "input-required", "pendingInput": state["pendingInput"]}
-        remaining = deadline - time.monotonic()
+        remaining = min(max_observation_ns, deadline - time.monotonic_ns()) / NS_PER_SECOND
         if remaining <= 0:
             return {**result, "reason": "timeout"}
         if not state["running"]:
             # An accepted prompt can be parked or still in admission.
             time.sleep(min(0.15, remaining))
-            remaining = deadline - time.monotonic()
+            remaining = min(max_observation_ns, deadline - time.monotonic_ns()) / NS_PER_SECOND
             if remaining <= 0:
                 return {**result, "reason": "timeout"}
         state = client.wait(session, observed_cursor, remaining)["state"]
@@ -323,7 +326,8 @@ def main():
     model.add_argument("--model", required=True)
     wait = actions.add_parser("wait", help="wait for a specific accepted prompt")
     wait.add_argument("--request-id", required=True)
-    wait.add_argument("--timeout", type=int, choices=range(1, 61), default=45, metavar="1-60")
+    wait.add_argument("--timeout", type=int, default=45, metavar="SECONDS",
+                      help="positive total wait in seconds (default: %(default)s)")
     wait.add_argument("--full", action="store_true", help="include the full completed answer")
     steer = actions.add_parser("steer")
     steer.add_argument("turn", type=int)
@@ -341,6 +345,8 @@ def main():
     h.add_argument("--query")
     h.add_argument("--full", action="store_true")
     args = parser.parse_args()
+    if args.action == "wait" and args.timeout <= 0:
+        wait.error("--timeout must be a positive number of seconds")
     if args.action == "start" and bool(args.provider) != bool(args.model):
         parser.error("--provider and --model must be supplied together")
     if getattr(args, "request_id", None) is not None and not args.request_id.strip():

@@ -18,6 +18,7 @@ import time
 
 
 TIMEOUT = 45
+NS_PER_SECOND = 1_000_000_000
 ITEM_TYPES = ("userMessage", "agentMessage", "plan", "commandExecution",
               "fileChange", "mcpToolCall", "contextCompaction")
 CONFIGURATION_FIELDS = ("model", "modelProvider", "reasoningEffort")
@@ -384,16 +385,16 @@ def exchange(state, request, start=False):
 
 
 def wait_for_turn(state, turn_id, timeout):
-    deadline = time.monotonic() + timeout
+    deadline = time.monotonic_ns() + timeout * NS_PER_SECOND
     while True:
         observed = exchange(state, {"action": "turn-status", "turn": turn_id})
         if observed["turn"]["status"] != "inProgress":
             return {**observed, "timedOut": False}
-        remaining = deadline - time.monotonic()
+        remaining = deadline - time.monotonic_ns()
         if remaining <= 0:
             return {**observed, "timedOut": True}
         # Poll from this client so the broker can still accept steering and cancellation.
-        time.sleep(min(0.5, remaining))
+        time.sleep(min(NS_PER_SECOND // 2, remaining) / NS_PER_SECOND)
 
 
 def cli(argv):
@@ -414,7 +415,8 @@ def cli(argv):
         commands.add_parser(action)
     wait = commands.add_parser("wait", help="wait for one accepted turn")
     wait.add_argument("--turn", required=True, help="turn ID returned by start or send")
-    wait.add_argument("--timeout", type=int, choices=range(1, 61), default=45, metavar="1-60")
+    wait.add_argument("--timeout", type=int, default=45, metavar="SECONDS",
+                      help="positive total wait in seconds (default: %(default)s)")
     history = commands.add_parser("history")
     history.add_argument("--turn", help="list items from this turn instead of listing turns")
     history.add_argument("--type", choices=ITEM_TYPES, action="append")
@@ -423,6 +425,8 @@ def cli(argv):
     history.add_argument("--limit", type=int, default=10, choices=range(1, 51), metavar="1-50")
     history.add_argument("--cursor", help="opaque nextCursor from the preceding page")
     args = parser.parse_args(argv)
+    if args.action == "wait" and args.timeout <= 0:
+        wait.error("--timeout must be a positive number of seconds")
     request = vars(args).copy()
     state = request.pop("state").resolve()
     info = state.stat()
