@@ -15,6 +15,7 @@ import subprocess
 import sys
 import threading
 import time
+from uuid import uuid4
 
 
 TIMEOUT = 45
@@ -22,6 +23,10 @@ NS_PER_SECOND = 1_000_000_000
 ITEM_TYPES = ("userMessage", "agentMessage", "plan", "commandExecution",
               "fileChange", "mcpToolCall", "contextCompaction")
 CONFIGURATION_FIELDS = ("model", "modelProvider", "reasoningEffort")
+SANDBOX_TYPES = {"read-only": "readOnly", "workspace-write": "workspaceWrite",
+                 "danger-full-access": "dangerFullAccess"}
+APPROVAL_METHODS = ("item/commandExecution/requestApproval", "item/fileChange/requestApproval",
+                    "item/permissions/requestApproval")
 
 
 def preview(text):
@@ -40,6 +45,10 @@ def item_summary(item, full=False):
     result = {key: item[key] for key in fields if item.get(key) is not None}
     if text := item_text(item):
         result["text"] = text if full else preview(text)
+    if item["type"] == "fileChange":
+        changes = item.get("changes", [])
+        result["changes"] = changes if full else [{"path": change["path"], "kind": change["kind"]}
+                                                  for change in changes]
     return result
 
 
@@ -74,8 +83,17 @@ def confirmed_configuration(response, expected):
     return configuration
 
 
+def check_permissions(response, expected):
+    actual = {key: response.get(key) for key in ("approvalPolicy", "approvalsReviewer")}
+    actual["sandbox"] = (response.get("sandbox") or {}).get("type")
+    for key, requested in expected.items():
+        value = SANDBOX_TYPES[requested] if key == "sandbox" else requested
+        if actual[key] != value:
+            raise RuntimeError(f"Codex reported {key}={actual[key]!r}, expected {value!r}")
+
+
 class AppServer:
-    def __init__(self, notify):
+    def __init__(self, notify, on_request):
         self.process = subprocess.Popen(
             ["codex", "app-server", "--listen", "stdio://"], stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, text=True, encoding="utf-8",
@@ -84,6 +102,7 @@ class AppServer:
         self.writer = threading.Lock()
         self.request_id = 0
         self.notify = notify
+        self.on_request = on_request
         self.reader = threading.Thread(target=self.read, daemon=True)
         self.reader.start()
 
@@ -99,9 +118,10 @@ class AppServer:
                 if "method" not in message:
                     self.responses.put(message)
                 elif "id" in message:
-                    self.write({"id": message["id"], "error": {
-                        "code": -32601, "message": "This controller has no interactive request handlers",
-                    }})
+                    if not self.on_request(message):
+                        self.write({"id": message["id"], "error": {
+                            "code": -32601, "message": "This interactive request is not enabled or supported",
+                        }})
                 else:
                     self.notify(message["method"], message.get("params") or {})
         except (OSError, ValueError, KeyError) as error:
@@ -148,6 +168,8 @@ class Broker:
         self.record_path = state / "thread.json"
         self.thread_id = None
         self.configuration = None
+        self.permissions = {}
+        self.pending_approvals = {}
         self.turn = None
         self.progress = OrderedDict()
         self.events_lock = threading.Lock()
@@ -165,11 +187,15 @@ class Broker:
                 raise RuntimeError("Attach using the same CODEX_HOME as the original session")
             self.thread_id = saved["threadId"]
             expected = saved.get("configuration", {})
+            self.permissions = {"approvalPolicy": saved.get("approvalPolicy", "never"),
+                                "approvalsReviewer": saved.get("approvalsReviewer", "user"),
+                                "sandbox": saved["sandbox"]}
             resumed = self.rpc.call("thread/resume", {
-                "threadId": self.thread_id, "cwd": saved["cwd"], "sandbox": saved["sandbox"],
-                "approvalPolicy": "never", "excludeTurns": True,
+                "threadId": self.thread_id, "cwd": saved["cwd"], "excludeTurns": True,
+                **self.permissions,
                 **configuration_params(expected),
             })
+            check_permissions(resumed, self.permissions)
             self.configuration = confirmed_configuration(resumed, expected)
             page = self.rpc.call("thread/turns/list", {
                 "threadId": self.thread_id, "limit": 1, "itemsView": "notLoaded",
@@ -180,14 +206,65 @@ class Broker:
                     if self.turn["status"] == "inProgress" and resumed["thread"]["status"]["type"] == "idle":
                         self.turn["status"] = "unknown"
 
+    def on_request(self, message):
+        method, params = message["method"], message.get("params") or {}
+        if (method not in APPROVAL_METHODS or self.permissions.get("approvalPolicy") != "on-request"
+                or not self.thread_id or params.get("threadId") != self.thread_id or not params.get("turnId")):
+            return False
+        fields = ("threadId", "turnId", "itemId", "command", "commandActions", "cwd", "reason",
+                  "kind", "grantRoot", "networkApprovalContext", "additionalPermissions",
+                  "permissions", "availableDecisions")
+        approval_id = str(uuid4())
+        approval = {"id": approval_id, "method": method,
+                    **{key: params[key] for key in fields if key in params}}
+        with self.events_lock:
+            if method == "item/fileChange/requestApproval":
+                item = self.progress.get(params.get("itemId"), {})
+                if "changes" in item:
+                    approval["changes"] = item["changes"]
+            self.pending_approvals[approval_id] = (message["id"], approval)
+        return True
+
+    def answer_approval(self, approval_id, decision):
+        with self.events_lock:
+            pending = self.pending_approvals.get(approval_id)
+            if not pending:
+                raise RuntimeError("Approval is no longer pending. Check status")
+            wire_id, approval = pending
+            if decision not in ("allow", "deny"):
+                raise RuntimeError("Decision must be allow or deny")
+            if approval["method"] == "item/permissions/requestApproval":
+                result = {"permissions": approval["permissions"] if decision == "allow" else {}, "scope": "turn"}
+            else:
+                choice = "accept" if decision == "allow" else "decline"
+                available = approval.get("availableDecisions")
+                if available is not None and choice not in available:
+                    if decision == "deny" and "cancel" in available:
+                        choice = "cancel"
+                    else:
+                        raise RuntimeError(f"Codex did not offer a one-time {decision} decision")
+                result = {"decision": choice}
+            self.rpc.write({"id": wire_id, "result": result})
+            del self.pending_approvals[approval_id]
+        return {"approvalId": approval_id, "decision": decision}
+
     def notify(self, method, params):
         if params.get("threadId") != self.thread_id:
             return
         with self.events_lock:
+            if method == "serverRequest/resolved":
+                for key, (wire_id, _) in list(self.pending_approvals.items()):
+                    if wire_id == params["requestId"]:
+                        del self.pending_approvals[key]
+                return
             if method in ("turn/started", "turn/completed"):
                 if method == "turn/started":
                     self.progress.clear()
                 self.turn = turn_summary(params["turn"])
+                if method == "turn/completed":
+                    for key, (_, approval) in list(self.pending_approvals.items()):
+                        if approval["turnId"] == self.turn["id"]:
+                            del self.pending_approvals[key]
                 return
             if not self.turn or params.get("turnId") != self.turn["id"]:
                 return
@@ -212,6 +289,8 @@ class Broker:
     def status(self):
         with self.events_lock:
             return {"threadId": self.thread_id, "configuration": self.configuration, "turn": self.turn,
+                    "permissions": self.permissions,
+                    "pendingApprovals": [approval for _, approval in self.pending_approvals.values()],
                     "progress": list(self.progress.values())}
 
     def start_turn(self, prompt):
@@ -222,7 +301,8 @@ class Broker:
             if not self.turn or self.turn["id"] != turn["id"]:
                 self.progress.clear()
                 self.turn = turn
-        return {"threadId": self.thread_id, "configuration": self.configuration, "turn": turn}
+        return {"threadId": self.thread_id, "configuration": self.configuration, "turn": turn,
+                "permissions": self.permissions}
 
     def history(self, request):
         params = {"threadId": self.thread_id, "limit": request["limit"], "sortDirection": "desc"}
@@ -264,12 +344,19 @@ class Broker:
         if action == "start":
             if self.thread_id:
                 raise RuntimeError("This directory already has a thread. Use status, attach, or send")
-            settings = {"cwd": request["cwd"], "sandbox": request["sandbox"], "approvalPolicy": "never"}
+            auto_review = request.get("approve_for_me", False)
+            permissions = {
+                "sandbox": request.get("sandbox") or ("workspace-write" if auto_review else "read-only"),
+                "approvalPolicy": "on-request" if auto_review else request.get("approval_policy", "never"),
+                "approvalsReviewer": "auto_review" if auto_review else "user",
+            }
+            settings = {"cwd": request["cwd"], **permissions}
             expected = {"model": request.get("model"), "reasoningEffort": request.get("effort")}
             configuration_overrides = configuration_params(expected)
             if expected["model"] is not None:
                 configuration_overrides["allowProviderModelFallback"] = False
             response = self.rpc.call("thread/start", {**settings, **configuration_overrides})
+            check_permissions(response, permissions)
             configuration = confirmed_configuration(response, expected)
             thread_id = response["thread"]["id"]
             tmp = self.record_path.with_suffix(".tmp")
@@ -280,6 +367,7 @@ class Broker:
             tmp.replace(self.record_path)
             self.thread_id = thread_id
             self.configuration = configuration
+            self.permissions = permissions
             return self.start_turn(request["prompt"])
         if not self.thread_id:
             raise RuntimeError("No thread yet. Use start")
@@ -287,7 +375,11 @@ class Broker:
         if action in ("status", "attach"):
             return current
         if action == "turn-status":
-            return {"threadId": self.thread_id, "turn": self.turn_status(request["turn"])}
+            turn = self.turn_status(request["turn"])
+            pending = [approval for approval in current["pendingApprovals"] if approval.get("turnId") == turn["id"]]
+            return {"threadId": self.thread_id, "turn": turn, "pendingApprovals": pending}
+        if action == "approve":
+            return self.answer_approval(request["approval"], request["decision"])
         if action == "history":
             return self.history(request)
         active = current["turn"] and current["turn"]["status"] == "inProgress"
@@ -328,7 +420,7 @@ def serve(state, lock_fd):
     endpoint = state / "control.sock"
     try:
         endpoint.unlink(missing_ok=True)
-        broker.rpc = AppServer(broker.notify)
+        broker.rpc = AppServer(broker.notify, broker.on_request)
         try:
             broker.initialize()
             with socketserver.UnixStreamServer(str(endpoint), Handler) as server:
@@ -390,6 +482,8 @@ def wait_for_turn(state, turn_id, timeout):
         observed = exchange(state, {"action": "turn-status", "turn": turn_id})
         if observed["turn"]["status"] != "inProgress":
             return {**observed, "timedOut": False}
+        if observed.get("pendingApprovals"):
+            return {**observed, "timedOut": False, "reason": "approval-required"}
         remaining = deadline - time.monotonic_ns()
         if remaining <= 0:
             return {**observed, "timedOut": True}
@@ -403,7 +497,11 @@ def cli(argv):
     commands = parser.add_subparsers(dest="action", required=True)
     start = commands.add_parser("start")
     start.add_argument("--cwd", type=Path, default=Path.cwd())
-    start.add_argument("--sandbox", choices=("read-only", "workspace-write"), default="read-only")
+    start.add_argument("--sandbox", choices=SANDBOX_TYPES, help="defaults to read-only")
+    approval_mode = start.add_mutually_exclusive_group()
+    approval_mode.add_argument("--approval-policy", choices=("never", "on-request"), default="never")
+    approval_mode.add_argument("--approve-for-me", action="store_true",
+                               help="use Codex automatic review with workspace-write")
     start.add_argument("--model", help="Codex model ID to require for this thread")
     start.add_argument("--effort", help="reasoning effort value supported by the selected model")
     steer = commands.add_parser("steer")
@@ -411,6 +509,9 @@ def cli(argv):
     for command in (start, commands.add_parser("send"), steer):
         command.add_argument("prompt", help="text to send, or - to read standard input")
     commands.add_parser("interrupt").add_argument("turn", help="active turn ID from status")
+    approve = commands.add_parser("approve", help="answer an exact pending approval")
+    approve.add_argument("approval", help="approval ID returned by wait or status")
+    approve.add_argument("decision", choices=("allow", "deny"))
     for action in ("status", "attach", "close"):
         commands.add_parser(action)
     wait = commands.add_parser("wait", help="wait for one accepted turn")
@@ -437,6 +538,8 @@ def cli(argv):
     if args.action == "attach" and not (state / "thread.json").is_file():
         parser.error("state has no saved thread. Use start")
     if args.action == "start":
+        if args.approve_for_me and args.sandbox not in (None, "workspace-write"):
+            start.error("--approve-for-me requires workspace-write")
         request["cwd"] = str(args.cwd.resolve(strict=True))
     if args.action == "history" and not args.turn and (args.type or args.query or args.full):
         parser.error("--type, --query, and --full require --turn")

@@ -59,7 +59,9 @@ class Client:
         return client
 
     def rpc(self, name, request, timeout=15):
-        method = f"session/{name}"
+        return self.remote(f"session/{name}", request, timeout)
+
+    def remote(self, method, request, timeout=15):
         rid = str(uuid4())
         code, _, body = self.request("POST", f"/api/{method}", {
             "type": "client-request", "rpcId": rid, "method": method,
@@ -257,22 +259,45 @@ def select_model(path, client, saved, args):
     return {"sessionId": saved["sessionId"], "selected": selection}
 
 
+def select_permissions(path, client, saved, preset):
+    saved.update(requestedPreset=preset, selectedPreset=None)
+    save(path, saved)
+    selection = client.remote("permissionPresets/set", {"sessionId": saved["sessionId"], "preset": preset})
+    if selection.get("currentValue") != preset:
+        raise RuntimeError("dsh returned a different permission preset. Run select-permissions to recover")
+    saved["selectedPreset"] = preset
+    save(path, saved)
+    return {"sessionId": saved["sessionId"], "selectedPreset": preset}
+
+
+def current_preset(client, session):
+    projection = client.rpc("projections", {"sessionId": session}) or {}
+    return projection.get("values", {}).get("permissions", {}).get("currentValue")
+
+
 def handle(args, directory):
     path = directory / "session.json"
     if args.action == "start":
         if path.exists():
-            raise RuntimeError("This directory already tracks a Session. Use status, select-model, or send")
+            raise RuntimeError("This directory already tracks a Session. Use status or send")
         cwd = args.cwd.resolve(strict=True)
         client = Client.connect(directory / "web.log")
         created = client.rpc("create", {"cwd": str(cwd)})
         session = created["sessionId"]
         saved = {"port": client.port, "cookie": client.cookie, "sessionId": session}
+        preset = getattr(args, "permission_preset", None)
+        if preset:
+            saved.update(requestedPreset=preset, selectedPreset=None)
+        if args.model:
+            saved.update(requestedModel={"provider": args.provider, "model": args.model}, selectedModel=None)
+        save(path, saved)
         if args.model:
             select_model(path, client, saved, args)
-        else:
-            save(path, saved)
+        if preset:
+            select_permissions(path, client, saved, preset)
         rid = args.request_id or str(uuid4())
-        return client.prompt(session, "queue", args.prompt, rid)
+        receipt = client.prompt(session, "queue", args.prompt, rid)
+        return {**receipt, "selectedPreset": preset} if preset else receipt
 
     saved = json.loads(path.read_text(encoding="utf-8"))
     session = saved["sessionId"]
@@ -285,24 +310,33 @@ def handle(args, directory):
     client = Client(saved["port"], saved["cookie"])
     if args.action == "status":
         current = status(client, session)
+        if saved.get("requestedPreset"):
+            current.update(requestedPreset=saved["requestedPreset"],
+                           permissionPreset=current_preset(client, session))
         return {**current, **{key: saved[key] for key in ("requestedModel", "selectedModel") if key in saved}}
     if args.action == "history":
         return history(client, session, args)
     if args.action in ("send", "steer"):
         if saved.get("requestedModel") and not saved.get("selectedModel"):
             raise RuntimeError("The requested model has not been confirmed. Run select-model before submitting")
+        if saved.get("requestedPreset") and (
+            not saved.get("selectedPreset") or current_preset(client, session) != saved["selectedPreset"]
+        ):
+            raise RuntimeError("The requested permission preset is unconfirmed or changed. Check status and select-permissions")
         rid = args.request_id or str(uuid4())
         if args.request_id:
             cut = client.state(session)["cursor"]
             observed = request_turn(client, session, rid, cut)
             if observed["accepted"]:
                 return {"sessionId": session, "requestId": rid, "accepted": True, "alreadyAccepted": True}
-    if args.action in ("send", "select-model"):
+    if args.action in ("send", "select-model", "select-permissions"):
         current = client.state(session)
         if current["running"] or current["queue"] or current["pendingInput"]:
             raise RuntimeError("The Session already has active or pending work. Check status")
         if args.action == "select-model":
             return select_model(path, client, saved, args)
+        if args.action == "select-permissions":
+            return select_permissions(path, client, saved, args.preset)
         return client.prompt(session, "queue", args.prompt, rid)
     current = status(client, session)
     turn = current["turn"]
@@ -321,9 +355,12 @@ def main():
     start.add_argument("--cwd", type=Path, required=True)
     start.add_argument("--provider")
     start.add_argument("--model")
+    start.add_argument("--permission-preset", help="explicit dsh Session permission preset")
     model = actions.add_parser("select-model")
     model.add_argument("--provider", required=True)
     model.add_argument("--model", required=True)
+    permissions = actions.add_parser("select-permissions", help="select a permission preset while idle")
+    permissions.add_argument("preset")
     wait = actions.add_parser("wait", help="wait for a specific accepted prompt")
     wait.add_argument("--request-id", required=True)
     wait.add_argument("--timeout", type=int, default=45, metavar="SECONDS",

@@ -40,6 +40,8 @@ If the host reaps shell background jobs, run the server command in its managed b
 
 Omit model flags to use the profile default. For DeepSeek V4.1 Flash on the official dsh route, put `--provider deepseek-official --model deepseek-flash` before the prompt. Check the configured endpoint if the user specifies who must receive the request. Use `workspace-write` on a fresh server and Session when authorized edits are required. Use `-` as the prompt to read it from stdin.
 
+Pass `--permission-preset NAME` to select a dsh preset before submitting the first prompt. For supervised edits, use `workspace-write` and connect the owner Web UI to the same server before submitting. Use `danger-full-access` only with explicit authorization for full child access. The experimental `auto` preset requires the Auto review integration in the Web profile and uses full child access with review. Host enforcement still applies.
+
 ## Follow the requested work
 
 `start` and `send` return admission receipts. Keep the state path, DSH home, `sessionId`, `requestId`, latest confirmed status, and expected output paths in the parent session's notes or compaction summary. Work on independent steps while dsh runs, then wait for that request. `--timeout` takes positive whole seconds and defaults to 45. For a longer wait such as `--timeout 600`, use a managed background job if the host's foreground timeout is shorter. A timeout leaves the turn running. If `wait` reports `input-required`, handle the concrete approval or question in an authorized dsh client attached to that server, or tell the user what is blocking progress. The Python controller does not answer interactive requests. After a normal completion, retrieve the full same-turn answer and verify it against the original task.
@@ -51,12 +53,15 @@ Omit model flags to use the profile default. For DeepSeek V4.1 Flash on the offi
 | Browse messages | `history --limit 5` |
 | Inspect the actual model route or audit tool calls | `history --kind route --kind tool --full` |
 | Recover an unconfirmed explicit selection while idle | `select-model --provider deepseek-official --model deepseek-flash` |
+| Select an authorized permission preset while idle | `select-permissions workspace-write` |
 | Follow up when idle | `send 'Check malformed input too.'` |
 | Insert an instruction at the next step of a running turn | `steer "$turn" 'Prioritize malformed input.'` |
 | Cancel the running turn | `interrupt "$turn"` |
 | Reconnect to the saved Session after a restart | `attach` |
 
 Only `reason: completed` reports a normal turn end. Use the returned answer, or check history if the result has no text. Other terminal outcomes include `aborted`, `error`, and `max-tokens`. After uncertain prompt submission, check `wait` or `history --kind inbox --query "$request_id"`. Reuse the original ID with `--request-id` only for the same submission. If `start` created the Session but model selection failed, run `select-model` and then `send` the original prompt. The controller blocks submissions while an explicit selection is unconfirmed.
+
+`pendingInput` tells you whether a pending interaction is an approval or a question. Use the owner Web UI for the details and to accept or deny the exact request. After an answer, wait again with the original request ID. If a permission preset selection failed or changed in the UI, check `status` and confirm the intended preset with `select-permissions` while the Session is idle before submitting again.
 
 Use `turn.number` from `status` for `steer` and `interrupt`. A turn can finish between the local check and server admission. Check history to confirm which turn received the message or whether the target turn ended as `aborted`. Cancellation preserves pending inbox entries and completed edits.
 

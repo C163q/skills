@@ -16,6 +16,7 @@ import subprocess
 import sys
 import threading
 import time
+from uuid import uuid4
 
 
 TIMEOUT = 45
@@ -249,8 +250,9 @@ class AcpProcess:
                 message = json.loads(line)
                 if "method" in message and "id" in message:
                     if message["method"] == "session/request_permission":
-                        result = self.on_permission(message.get("params") or {})
-                        self.write({"jsonrpc": "2.0", "id": message["id"], "result": result})
+                        result = self.on_permission(message["id"], message.get("params") or {})
+                        if result is not None:
+                            self.write({"jsonrpc": "2.0", "id": message["id"], "result": result})
                     else:
                         self.write({
                             "jsonrpc": "2.0",
@@ -311,6 +313,7 @@ class Broker:
         self.active_prompt_id = None
         self.superseded_prompt_ids = set()
         self.progress = OrderedDict()
+        self.pending_approvals = {}
         self.live_agent_text = ""
         self.live_thought_text = ""
         self.recorded_turns = []
@@ -439,13 +442,22 @@ class Broker:
         while len(self.progress) > 12:
             self.progress.popitem(last=False)
 
-    def on_permission(self, params):
+    def on_permission(self, wire_id, params):
+        if not self.session_id or params.get("sessionId") != self.session_id:
+            return {"outcome": {"outcome": "cancelled"}}
         options = params.get("options") or []
         allow = bool(self.settings.get("skipPermissions")) and self.settings.get("mode") != "plan"
         wanted = ("allow_once", "allow_always") if allow else ("reject_once", "reject_always")
         chosen = next((opt["optionId"] for opt in options if opt.get("kind") in wanted), None)
         with self.events_lock:
             tool_call = params.get("toolCall") or {}
+            if self.settings.get("approvalPolicy") == "ask" and self.turn and self.turn["status"] == "inProgress":
+                approval_id = str(uuid4())
+                self.pending_approvals[approval_id] = (wire_id, {
+                    "id": approval_id, "sessionId": self.session_id, "turnId": self.turn["id"],
+                    "toolCall": tool_call, "options": options,
+                })
+                return None
             self._record_progress(
                 f"perm:{tool_call.get('toolCallId') or time.monotonic_ns()}",
                 {
@@ -457,6 +469,23 @@ class Broker:
         if chosen:
             return {"outcome": {"outcome": "selected", "optionId": chosen}}
         return {"outcome": {"outcome": "cancelled"}}
+
+    def answer_approval(self, approval_id, decision):
+        with self.events_lock:
+            pending = self.pending_approvals.get(approval_id)
+            if not pending:
+                raise RuntimeError("Approval is no longer pending. Check status")
+            wire_id, approval = pending
+            if decision not in ("allow", "deny"):
+                raise RuntimeError("Decision must be allow or deny")
+            kind = "allow_once" if decision == "allow" else "reject_once"
+            option = next((option for option in approval["options"] if option.get("kind") == kind), None)
+            if option is None and decision == "allow":
+                raise RuntimeError("Antigravity did not offer a one-time allow decision")
+            outcome = {"outcome": "selected", "optionId": option["optionId"]} if option else {"outcome": "cancelled"}
+            self.rpc.write({"jsonrpc": "2.0", "id": wire_id, "result": {"outcome": outcome}})
+            del self.pending_approvals[approval_id]
+        return {"approvalId": approval_id, "decision": decision}
 
     def notify(self, method, params):
         if method != "session/update" or params.get("sessionId") != self.session_id:
@@ -516,6 +545,7 @@ class Broker:
             if rid != self.active_prompt_id:
                 return
             self.active_prompt_id = None
+            self.pending_approvals.clear()
             if "error" in message:
                 err = message["error"]
                 detail = err.get("message") if isinstance(err, dict) else str(err)
@@ -534,6 +564,7 @@ class Broker:
 
     def on_acp_exit(self):
         with self.events_lock:
+            self.pending_approvals.clear()
             if self.active_prompt_id is not None and self.turn and self.turn.get("status") == "inProgress":
                 self.active_prompt_id = None
                 self.turn["status"] = "failed"
@@ -562,6 +593,7 @@ class Broker:
                 "sessionId": self.session_id,
                 "turn": dict(self.turn) if self.turn else None,
                 "progress": list(self.progress.values()),
+                "pendingApprovals": [approval for _, approval in self.pending_approvals.values()],
             }
             if self.title:
                 result["title"] = self.title
@@ -684,6 +716,7 @@ class Broker:
                     "effort": request.get("effort"),
                     "sandbox": not request.get("no_sandbox", False),
                     "skipPermissions": bool(request.get("dangerously_skip_permissions", False)),
+                    "approvalPolicy": request.get("approval_policy", "deny"),
                     "appDataDir": str(app_data_dir),
                     "appDataDirArg": request.get("app_data_dir"),
                     "geminiDirArg": request.get("gemini_dir"),
@@ -705,7 +738,11 @@ class Broker:
         if action in ("status", "attach"):
             return current
         if action == "turn-status":
-            return {"sessionId": self.session_id, "turn": self.turn_status(request["turn"])}
+            turn = self.turn_status(request["turn"])
+            pending = [approval for approval in current["pendingApprovals"] if approval["turnId"] == turn["id"]]
+            return {"sessionId": self.session_id, "turn": turn, "pendingApprovals": pending}
+        if action == "approve":
+            return self.answer_approval(request["approval"], request["decision"])
         if action == "history":
             return self.history(request)
 
@@ -742,7 +779,12 @@ class Broker:
                 return {"sessionId": self.session_id, "turn": dict(self.turn), "steered": True}
 
         # interrupt
-        self.rpc.notify("session/cancel", {"sessionId": self.session_id})
+        with self.events_lock:
+            self.rpc.notify("session/cancel", {"sessionId": self.session_id})
+            for wire_id, _ in self.pending_approvals.values():
+                self.rpc.write({"jsonrpc": "2.0", "id": wire_id,
+                                "result": {"outcome": {"outcome": "cancelled"}}})
+            self.pending_approvals.clear()
         return {"sessionId": self.session_id, "turnId": current["turn"]["id"], "cancelSent": True}
 
 
@@ -829,6 +871,8 @@ def wait_for_turn(state, turn_id, timeout):
         observed = exchange(state, {"action": "turn-status", "turn": turn_id})
         if observed["turn"]["status"] != "inProgress":
             return {**observed, "timedOut": False}
+        if observed.get("pendingApprovals"):
+            return {**observed, "timedOut": False, "reason": "approval-required"}
         remaining = deadline - time.monotonic_ns()
         if remaining <= 0:
             return {**observed, "timedOut": True}
@@ -848,8 +892,10 @@ def cli(argv):
     start.add_argument("--model", help="model ID from `agy models` (base or model-effort form)")
     start.add_argument("--effort", choices=EFFORTS, help="reasoning effort level")
     start.add_argument("--no-sandbox", action="store_true", help="disable terminal sandbox restrictions")
-    start.add_argument("--dangerously-skip-permissions", action="store_true",
-                       help="auto-approve tool permission requests (ignored in plan mode)")
+    approval_mode = start.add_mutually_exclusive_group()
+    approval_mode.add_argument("--approval-policy", choices=("deny", "ask"), default="deny")
+    approval_mode.add_argument("--dangerously-skip-permissions", action="store_true",
+                               help="pass native unattended approval flag to agy")
     start.add_argument("--app-data-dir", help="override agy --app-data-dir")
     start.add_argument("--gemini-dir", help="override agy --gemini-dir")
 
@@ -860,6 +906,9 @@ def cli(argv):
         command.add_argument("prompt", help="text to send, or - to read standard input")
 
     commands.add_parser("interrupt").add_argument("turn", help="active turn ID from status")
+    approve = commands.add_parser("approve", help="answer an exact pending approval")
+    approve.add_argument("approval", help="approval ID returned by wait or status")
+    approve.add_argument("decision", choices=("allow", "deny"))
     for action in ("status", "attach", "close"):
         commands.add_parser(action)
 

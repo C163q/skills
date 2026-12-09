@@ -21,12 +21,15 @@ state=$(mktemp -d "$state_parent/agy-agent.XXXXXX") || exit 1
 python3 "$ctl" "$state" start --cwd "$PWD" 'Review the parser changes and report findings with file paths.'
 ```
 
-Give Antigravity the objective, relevant file paths or inputs, and the expected output. The default is `--mode plan` with `--sandbox` enabled and any `session/request_permission` prompt rejected. Note that `plan` is prompt-level read-only guidance rather than a kernel-level read-only mount; `--sandbox` enforces terminal sandbox restrictions. Pass `--mode accept-edits` or `--mode auto` when editing is part of the delegated task, and pass `--dangerously-skip-permissions` only when unattended approval of elevated actions is authorized. Optional flags on `start` include `--model <id>` (from `agy models`), `--effort <low|medium|high|xhigh>`, and repeatable `--add-dir <path>`. For a multiline prompt, pass `-` as the prompt and supply text on stdin.
+Give Antigravity the objective, relevant file paths or inputs, and the expected output. The default is `--mode plan` with terminal sandboxing enabled and permission requests denied by the controller. Plan mode gives the agent read-only guidance. Pass `--mode accept-edits` or `--mode auto` for authorized edits. Use `--approval-policy ask` to surface permission requests for the user, including requests left for human review in `auto` mode. The native `--dangerously-skip-permissions` flag requests unattended approval and requires explicit authorization. Use `--no-sandbox` only when the user explicitly authorizes omitting agy's terminal sandbox flag. Host enforcement still applies.
+
+Optional flags on `start` include `--model <id>` (from `agy models`), `--effort <low|medium|high|xhigh>`, and repeatable `--add-dir <path>`. For a multiline prompt, pass `-` as the prompt and supply text on stdin.
 
 | Action | Arguments after `python3 "$ctl" "$state"` |
 | --- | --- |
 | Check current status and recent progress | `status` |
 | Wait for the turn returned by `start` or `send` | `wait --turn "$turn" --timeout 45` |
+| Answer a pending approval with the user's decision | `approve "$approval_id" allow` or `approve "$approval_id" deny` |
 | List turns (newest first) | `history --limit 5` |
 | Read selected items from one turn (or `all`) | `history --turn "$turn" --type assistant --query 'parser'` |
 | Read full untruncated text of selected items | `history --turn "$turn" --type assistant --full` |
@@ -37,6 +40,8 @@ Give Antigravity the objective, relevant file paths or inputs, and the expected 
 | Shut down the idle controller and keep the saved session | `close` |
 
 Delegate only the authorized inputs and carry over the task's constraints. The local controller sends model-visible input to Antigravity's configured model provider. For an excerpt-only task, pass the excerpt and restrict the workspace and tools to the authorized data. A file-write policy alone does not control reads or provider traffic. If a required interactive action cannot be handled by this controller, identify the blocker for the user.
+
+If `wait` returns `reason: approval-required`, show the user the requested action and target from `pendingApprovals`. Answer using that request's `id` and the user's decision, then continue waiting for the same turn. Manual answers select one-time ACP options. If agy offers no one-time approval, the controller rejects `allow`. Use current IDs from `status` after cancellation or reconnect.
 
 `start` and `send` return immediately without waiting for the turn to finish. Work on independent steps and call `status` at natural checkpoints to inspect live tool calls, plans, and streaming output tails. Use the latest `turn.id` for `steer` or `interrupt`. `steer` injects a message into the active turn without cancelling in-flight tools; if it races with turn completion, read `status` again and use `send` if the instruction still applies. After `interrupt`, confirm `status` shows `cancelled` before calling `send`. Cancellation leaves earlier file edits and completed actions in place.
 

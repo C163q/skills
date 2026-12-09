@@ -4,7 +4,7 @@ The lifecycle below was verified against Antigravity CLI (`agy`) 1.5.21. Run `ag
 
 ## Direct ACP over a persistent stdio transport
 
-Launch `agy acp --stdio --sandbox` (adding `--add-dir <path>` or `--dangerously-skip-permissions` only when authorized) as a managed subprocess. Keep stdin and stdout open, read stdout continuously as newline-delimited JSON-RPC 2.0, and send stderr to a separate log. Handle server-to-client `session/request_permission` requests by selecting an `allow_*` or `reject_*` `optionId` (or `{"outcome": {"outcome": "cancelled"}}`).
+Launch `agy acp --stdio --sandbox` (adding `--add-dir <path>` or `--dangerously-skip-permissions` only when authorized) as a managed subprocess. Keep stdin and stdout open, read stdout continuously as newline-delimited JSON-RPC 2.0, and send stderr to a separate log. For human review, keep a `session/request_permission` request pending while the user decides. Reply on its JSON-RPC ID with the offered `allow_once` or `reject_once` option ID. To cancel a pending request, reply with `{"outcome": {"outcome": "cancelled"}}`.
 
 1. Call `initialize` with `{"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "...", "version": "..."}}`.
 2. Call `session/new` with `{"cwd": "/abs/path", "mcpServers": []}`. Save `result.sessionId`, `cwd`, and requested `mode`/`model`/`thought_level`. Apply mode with `session/set_mode` (`{"sessionId", "modeId"}` where `modeId` is `plan`, `default`, `accept-edits`, or `auto`), and apply model or effort with `session/set_config_option` (`configId: "model"` or `"thought_level"`).

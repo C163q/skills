@@ -25,6 +25,7 @@ Check the HTTP status, the matching envelope `rpcId`, and `result.ok`. Read the 
 | `session/selectModel` | Pass `sessionId`, `provider`, and `model` when selecting an explicit route. Check `selected`. |
 | `session/prompt` | Pass `sessionId`, `mode`, a unique prompt `requestId`, and `content: [{"type":"text","text":"…"}]`. `mode: "queue"` admits the next turn. `mode: "steer"` targets the next step and may start a turn on an idle Session. `accepted` is an admission receipt. |
 | `session/state` | Pass `sessionId`. `active` indicates the Agent is loaded and `running` indicates execution. `queue` includes still-pending entries and `pendingInput` identifies interactive blockers. `cursor` is the observed log cut. |
+| `permissionPresets/set` | Pass the live `sessionId` and the preset name as `preset`. Confirm `currentValue` before sending work that requires that preset. Read it again in `session/projections` under `values.permissions.currentValue`. |
 | `session/events` | Pass `address: {"kind":"session","sessionId":"…"}` and a small `maxMessages`. Each event is in `records[].event`. Optional `throughSeq` pins the inclusive cut. Use the first raw event sequence as the next exclusive `beforeSeq` when `hasMore` is true. These reads leave stored Sessions cold. |
 | `session/cancel` | Pass `sessionId`. `accepted` acknowledges the request to cancel the current turn. The endpoint retains queued input. |
 

@@ -11,6 +11,8 @@ Launch `codex app-server --listen stdio://` as a managed subprocess. Keep stdin 
 3. Call `turn/start` with `threadId` and `input`. A text input is `[{"type":"text","text":"Your instruction","text_elements":[]}]`. Save `result.turn.id`. Keep draining events while other work proceeds. `item/started` and `item/completed` show useful milestones. Command output deltas may arrive later than the command starts. Track `turn/completed` and inspect `params.turn.status` for `completed`, `failed`, or `interrupted`.
 4. Call `turn/steer` with `threadId`, `expectedTurnId` set to the active ID, and `input`. Check the returned `turnId`. A stale turn ID is rejected. Call `turn/interrupt` with `threadId` and `turnId` to cancel, then watch for the matching terminal event.
 
+For human review, pass `approvalPolicy: "on-request"` and `approvalsReviewer: "user"` on thread start and resume. Command and file approval requests use `item/commandExecution/requestApproval` and `item/fileChange/requestApproval`. Reply to the original JSON-RPC ID with the offered `accept` or `decline` decision. For `item/permissions/requestApproval`, return the granted permissions with `scope: "turn"`. An empty grant denies access. Watch `serverRequest/resolved` and turn completion to discard stale requests. Route native automatic review with `approvalsReviewer: "auto_review"` and `sandbox: "workspace-write"`.
+
 For a short progress check, use `thread/read` with `includeTurns: false` for runtime status and the current connection's latest events for activity. For saved history, call `thread/turns/list` with `threadId`, `limit`, `sortDirection: "desc"`, and `itemsView: "notLoaded"`. Then call `thread/items/list` with `threadId`, the selected `turnId`, and a small `limit`. In the tested version, each result row contains `turnId` and `item`. Read `item.type`, `item.text` for an `agentMessage`, or text entries in `item.content` for a `userMessage`. Reuse `nextCursor` as the next request's `cursor`. An older server can provide `thread/read` with `includeTurns: true` or `thread/turns/list` with `itemsView: "full"` if supported. Project or redact the returned data locally before bringing it into the parent context.
 
 ## One turn at a time with `codex exec`
@@ -24,6 +26,8 @@ exec codex -a never exec --skip-git-repo-check -s "$sandbox" -C "$work" --json \
 ```
 
 Add `-m MODEL` for a specific model and `-c 'model_reasoning_effort="high"'` for a specific effort, using the requested values. Use the same overrides on resume. The leading shell `exec` exposes Codex's own exit code to the job manager.
+
+Use the App Server flow for human approval. For a CLI job with native automatic review explicitly authorized, replace `-a never` with the CLI's `--approve-for-me` configuration and use `workspace-write`.
 
 Read `thread_id` from `thread.started` and save it alongside the job ID, log paths, latest confirmed status, and expected output paths.
 
