@@ -308,6 +308,7 @@ class Broker:
         self.settings = {}
         self.title = None
         self.usage_window = None
+        self.command_catalogs = {}
         self.turn_seq = 0
         self.turn = None
         self.active_prompt_id = None
@@ -488,11 +489,19 @@ class Broker:
         return {"approvalId": approval_id, "decision": decision}
 
     def notify(self, method, params):
-        if method != "session/update" or params.get("sessionId") != self.session_id:
+        if method != "session/update":
             return
+        session_id = params.get("sessionId")
         update = params.get("update") or {}
         kind = update.get("sessionUpdate")
         with self.events_lock:
+            if kind == "available_commands_update":
+                # The initial catalog can arrive before the session/new response.
+                if session_id and self.session_id in (None, session_id):
+                    self.command_catalogs[session_id] = update.get("availableCommands")
+                return
+            if session_id != self.session_id:
+                return
             if kind == "session_info_update":
                 if title := update.get("title"):
                     self.title = title
@@ -737,6 +746,16 @@ class Broker:
         current = self.status()
         if action in ("status", "attach"):
             return current
+        if action in ("commands", "command"):
+            with self.events_lock:
+                catalog = self.command_catalogs.get(self.session_id)
+            if action == "commands":
+                return {"sessionId": self.session_id, "commands": catalog}
+            name = request["line"].split()[0][1:]
+            if catalog is None:
+                raise RuntimeError("The ACP command list has not arrived. Run commands again")
+            if not any(entry["name"] == name for entry in catalog):
+                raise RuntimeError(f"/{name} is not advertised for this ACP session. Run commands")
         if action == "context":
             window = current.get("contextWindow")
             used, size = (window.get("used"), window.get("size")) if window else (None, None)
@@ -757,10 +776,12 @@ class Broker:
             return self.history(request)
 
         active = bool(current["turn"] and current["turn"]["status"] == "inProgress")
-        if action in ("send", "close") and active:
+        if action in ("send", "close", "command") and active:
             raise RuntimeError("A turn is active. Wait, steer, or interrupt it first")
         if action == "send":
             return self._begin_turn(request["prompt"])
+        if action == "command":
+            return self._begin_turn(request["line"])
         if action == "close":
             with suppress(RuntimeError, OSError):
                 self.rpc.call("session/close", {"sessionId": self.session_id}, timeout=5)
@@ -922,9 +943,12 @@ def cli(argv):
     for action in ("status", "attach", "close"):
         commands.add_parser(action)
     commands.add_parser("context", help="show the latest Antigravity ACP context usage sample")
+    commands.add_parser("commands", help="list the commands advertised by the ACP session")
+    command = commands.add_parser("command", help="run an advertised ACP slash command in the idle session")
+    command.add_argument("line", help="complete command line, including the leading slash")
 
     wait = commands.add_parser("wait", help="wait for one accepted turn")
-    wait.add_argument("--turn", required=True, help="turn ID returned by start or send")
+    wait.add_argument("--turn", required=True, help="turn ID returned by start, send, or command")
     wait.add_argument("--timeout", type=int, default=45, metavar="SECONDS",
                       help="positive total wait in seconds (default: %(default)s)")
     history = commands.add_parser("history")
@@ -936,6 +960,8 @@ def cli(argv):
     history.add_argument("--cursor", help="opaque nextCursor from the preceding page")
 
     args = parser.parse_args(argv)
+    if args.action == "command" and not re.match(r"^/[^/\s]", args.line):
+        command.error("expected a slash command at the beginning of the line")
     if args.action == "wait" and args.timeout <= 0:
         wait.error("--timeout must be a positive number of seconds")
     request = vars(args).copy()

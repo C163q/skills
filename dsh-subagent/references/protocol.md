@@ -6,7 +6,7 @@ Verified with `dsh` 0.2.3-alpha.2, local source revision `4b399c39a6`, and DeepS
 
 Launch an owned Web server bound to `127.0.0.1`, with `--port 0 --no-open` and a private startup log. The `dsh web:` line supplies the chosen port and an owner token. Send `GET /connect?token=<url-encoded-token>&interactions=none` without following redirects. On HTTP 302, retain the returned `Set-Cookie` name and value. Send it as `Cookie` to the same server. This unary client does not open a WebSocket. The token and Cookie grant local owner access. Keep them in private files and out of tool output.
 
-Post each method to `/api/<namespace>/<method>` as `application/json`. Give it a fresh envelope `rpcId`. The single business parameter in these calls is `args.request`.
+Post each method to `/api/<namespace>/<method>` as `application/json`. Give it a fresh envelope `rpcId`. Session methods take their business parameters inside `args.request`.
 
 ```json
 {
@@ -34,6 +34,12 @@ For progress, summarize `tool/call`, `tool/result`, `assistant/message`, and `tu
 For steering, inspect `agent/inbox/spliced` for `target: next-step` and the matching `requestId` in the inserted message's `source.rpcId`. Confirm the reply belongs to the intended turn. The mutation endpoints address the Session. Keep one controller per Session, check state first, and reconcile with the journal if the turn ends during submission. After a transport error, look for the prompt `requestId` in the pending queue and the journal before retrying.
 
 `dsh headless --json` is a different surface for one invocation at a time. It can resume saved Sessions with `--session-id` and uses the invocation directory for workspace matching. To steer or cancel a live turn without stopping the server, use the Web Session API above.
+
+## Host slash commands
+
+Send `commands/list` with `payload.args: {"agentId":"<sessionId>"}` for the Session's effective host command descriptors. Send `commands/execute` with `payload.args: {"agentId":"<sessionId>","line":"/acp","submittedAttachments":[]}` for a text-only invocation. Use the catalog names as returned by the host. The slash must be the first character.
+
+The gateway returns a successful RPC without `result.value` when the host cannot resolve the line. An admitted command returns `result.value.commandId` and `result.value.result`. Check the inner result's `kind` for handler success or error. After a transport failure, consult `command/run` and `command/done` in the Session log before retrying. The host catalog depends on the active profile, Session, and plugins. [DSH commands reference](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/interaction/commands/README.md)
 
 ## Waiting and provider scope
 

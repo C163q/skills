@@ -15,6 +15,20 @@ For human review, pass `approvalPolicy: "on-request"` and `approvalsReviewer: "u
 
 For a short progress check, use `thread/read` with `includeTurns: false` for runtime status and the current connection's latest events for activity. For saved history, call `thread/turns/list` with `threadId`, `limit`, `sortDirection: "desc"`, and `itemsView: "notLoaded"`. Then call `thread/items/list` with `threadId`, the selected `turnId`, and a small `limit`. In the tested version, each result row contains `turnId` and `item`. Read `item.type`, `item.text` for an `agentMessage`, or text entries in `item.content` for a `userMessage`. Reuse `nextCursor` as the next request's `cursor`. An older server can provide `thread/read` with `includeTurns: true` or `thread/turns/list` with `itemsView: "full"` if supported. Project or redact the returned data locally before bringing it into the parent context.
 
+## Programmatic command discovery
+
+Inspect the installed version's App Server methods before adding a direct call:
+
+```sh
+schema_dir=$(mktemp -d) || exit 1
+codex app-server generate-json-schema --out "$schema_dir"
+jq -r '.oneOf[].properties.method.enum[]?' "$schema_dir/ClientRequest.json"
+```
+
+Add `--experimental` to include methods gated by experimental API opt-in. Availability also depends on configuration, account entitlement, and thread state. Send the documented method and parameters as JSON-RPC. Text input to `turn/start` is a model prompt even when it starts with `/`. [App Server documentation](https://learn.chatgpt.com/docs/app-server)
+
+For thread operations, use `thread/list` to find a saved thread, `thread/resume` to reopen it, `thread/fork` to branch it, or `thread/archive` to archive it. Use `thread/goal/get`, `thread/goal/set`, or `thread/goal/clear` for the native goal. Build a status view from `thread/read`, the thread's effective configuration, and `thread/tokenUsage/updated`. Clipboard copies, themes, and status-line rendering are client operations.
+
 ## One turn at a time with `codex exec`
 
 Use the host's managed background facility. In dsh, call `bash` with `run_in_background: true` and save the returned job ID. Set `work` to the authorized workspace, `state` to an absolute private directory, and `sandbox` to `read-only` or the authorized `workspace-write`. Put the initial prompt in `$state/first.prompt`. Run this as the job's shell command, with those variables set in that call.

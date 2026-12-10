@@ -21,7 +21,20 @@ from uuid import uuid4
 TIMEOUT = 45
 NS_PER_SECOND = 1_000_000_000
 ITEM_TYPES = ("userMessage", "agentMessage", "plan", "commandExecution",
-              "fileChange", "mcpToolCall", "contextCompaction")
+              "fileChange", "mcpToolCall", "contextCompaction", "enteredReviewMode", "exitedReviewMode")
+SLASH_ACTIONS = {
+    "compact": ["compact"],
+    "mcp": ["mcp"],
+    "model": ["models", "start --model ID"],
+    "new": ["start (use a fresh state directory)"],
+    "rename": ["rename NAME"],
+    "review": ["review --uncommitted", "review --base BRANCH", "review --commit SHA"],
+    "skills": ["skills", "send --skill NAME"],
+    "status": ["status", "context"],
+    "usage": ["usage", "rate-limits"],
+}
+READ_METHODS = {"models": "model/list", "mcp": "mcpServerStatus/list",
+                "usage": "account/usage/read", "rate-limits": "account/rateLimits/read"}
 CONFIGURATION_FIELDS = ("model", "modelProvider", "reasoningEffort")
 SANDBOX_TYPES = {"read-only": "readOnly", "workspace-write": "workspaceWrite",
                  "danger-full-access": "dangerFullAccess"}
@@ -37,7 +50,7 @@ def item_text(item):
     if item["type"] == "userMessage":
         return "\n".join(part["text"] for part in item.get("content", [])
                          if part["type"] == "text")
-    return item.get("text") or item.get("command") or item.get("name") or ""
+    return item.get("text") or item.get("command") or item.get("name") or item.get("review") or ""
 
 
 def item_summary(item, full=False):
@@ -172,6 +185,7 @@ class Broker:
         self.permissions = {}
         self.pending_approvals = {}
         self.turn = None
+        self.review_turn_id = None
         self.context_usage = None
         self.turn_started = threading.Event()
         self.progress = OrderedDict()
@@ -271,15 +285,25 @@ class Broker:
                         del self.pending_approvals[key]
                 return
             if method in ("turn/started", "turn/completed"):
+                turn = turn_summary(params["turn"])
+                if self.review_turn_id and turn["id"] != self.review_turn_id:
+                    # The inline review can report an internal start under a separate ID.
+                    return
                 if method == "turn/started":
                     self.progress.clear()
-                self.turn = turn_summary(params["turn"])
+                self.turn = turn
                 self.turn_started.set()
                 if method == "turn/completed":
+                    self.review_turn_id = None
                     for key, (_, approval) in list(self.pending_approvals.items()):
                         if approval["turnId"] == self.turn["id"]:
                             del self.pending_approvals[key]
                 return
+            if method == "item/started" and params["item"]["type"] == "enteredReviewMode":
+                self.review_turn_id = params["turnId"]
+                if not self.turn or self.turn["id"] != self.review_turn_id:
+                    self.turn = {"id": self.review_turn_id, "status": "inProgress"}
+                    self.progress.clear()
             if not self.turn or params.get("turnId") != self.turn["id"]:
                 return
             if method in ("item/started", "item/completed"):
@@ -332,12 +356,17 @@ class Broker:
 
     def start_turn(self, turn_input):
         response = self.rpc.call("turn/start", {"threadId": self.thread_id, "input": turn_input})
-        turn = turn_summary(response["turn"])
+        return self.observe_turn(response["turn"])
+
+    def observe_turn(self, turn, review=False):
+        turn = turn_summary(turn)
         with self.events_lock:
             # A notification can arrive before the RPC response.
             if not self.turn or self.turn["id"] != turn["id"]:
                 self.progress.clear()
                 self.turn = turn
+            if review and self.turn["status"] == "inProgress":
+                self.review_turn_id = turn["id"]
         return {"threadId": self.thread_id, "configuration": self.configuration, "turn": turn,
                 "permissions": self.permissions}
 
@@ -427,6 +456,15 @@ class Broker:
                 return {"threadId": self.thread_id, "context": self.context_usage}
         if action == "skills":
             return {"threadId": self.thread_id, **self.skills(self.cwd)}
+        if action in READ_METHODS:
+            params = {key: request[key] for key in ("limit", "cursor") if request.get(key) is not None}
+            if action == "mcp":
+                params.update(threadId=self.thread_id, detail="toolsAndAuthOnly")
+            if action == "models" and self.configuration.get("modelProvider"):
+                params["modelProvider"] = self.configuration["modelProvider"]
+            return self.rpc.call(READ_METHODS[action], params or None)
+        if action == "rename":
+            return self.rpc.call("thread/name/set", {"threadId": self.thread_id, "name": request["name"]})
         if action == "turn-status":
             turn = self.turn_status(request["turn"])
             pending = [approval for approval in current["pendingApprovals"] if approval.get("turnId") == turn["id"]]
@@ -436,12 +474,15 @@ class Broker:
         if action == "history":
             return self.history(request)
         active = current["turn"] and current["turn"]["status"] == "inProgress"
-        if action in ("send", "close", "compact") and active:
+        if action in ("send", "close", "compact", "review") and active:
             raise RuntimeError("A turn is active. Wait, steer, or interrupt it first")
         if action == "send":
             return self.start_turn(self.prompt_input(request, self.cwd))
         if action == "compact":
             return self.compact(current["turn"])
+        if action == "review":
+            response = self.rpc.call("review/start", {"threadId": self.thread_id, "target": request["target"]})
+            return self.observe_turn(response["turn"], review=True)
         if action == "close":
             self.closed = True
             return {"closed": True}
@@ -575,8 +616,22 @@ def cli(argv):
     commands.add_parser("context", help="show the latest App Server context usage sample")
     commands.add_parser("skills", help="list skills discovered for this thread's workspace")
     commands.add_parser("compact", help="start native compaction in the idle thread")
+    commands.add_parser("commands", help="list terminal commands with a corresponding controller action")
+    for action, help_text in (("models", "list models available from this thread's provider"),
+                              ("mcp", "list this thread's MCP servers and tools")):
+        lookup = commands.add_parser(action, help=help_text)
+        lookup.add_argument("--cursor", help="opaque nextCursor from the preceding page")
+        lookup.add_argument("--limit", type=int, choices=range(1, 101), metavar="1-100")
+    commands.add_parser("usage", help="read ChatGPT account token activity")
+    commands.add_parser("rate-limits", help="read ChatGPT account quota windows")
+    commands.add_parser("rename", help="rename the current Codex thread").add_argument("name")
+    review = commands.add_parser("review", help="start a native review in the idle thread")
+    target = review.add_mutually_exclusive_group(required=True)
+    target.add_argument("--uncommitted", action="store_true", help="review working-tree changes")
+    target.add_argument("--base", metavar="BRANCH", help="review changes from a base branch")
+    target.add_argument("--commit", metavar="SHA", help="review changes in one commit")
     wait = commands.add_parser("wait", help="wait for one accepted turn")
-    wait.add_argument("--turn", required=True, help="turn ID returned by start or send")
+    wait.add_argument("--turn", required=True, help="turn ID returned by start, send, compact, or review")
     wait.add_argument("--timeout", type=int, default=45, metavar="SECONDS",
                       help="positive total wait in seconds (default: %(default)s)")
     history = commands.add_parser("history")
@@ -587,6 +642,9 @@ def cli(argv):
     history.add_argument("--limit", type=int, default=10, choices=range(1, 51), metavar="1-50")
     history.add_argument("--cursor", help="opaque nextCursor from the preceding page")
     args = parser.parse_args(argv)
+    if args.action == "commands":
+        print(json.dumps({"commands": [{"name": name, "actions": actions} for name, actions in SLASH_ACTIONS.items()]}))
+        return
     if args.action == "wait" and args.timeout <= 0:
         wait.error("--timeout must be a positive number of seconds")
     request = vars(args).copy()
@@ -602,6 +660,13 @@ def cli(argv):
         if args.approve_for_me and args.sandbox not in (None, "workspace-write"):
             start.error("--approve-for-me requires workspace-write")
         request["cwd"] = str(args.cwd.resolve(strict=True))
+    if args.action == "review":
+        if args.base is not None:
+            request["target"] = {"type": "baseBranch", "branch": args.base}
+        elif args.commit is not None:
+            request["target"] = {"type": "commit", "sha": args.commit}
+        else:
+            request["target"] = {"type": "uncommittedChanges"}
     if args.action == "history" and not args.turn and (args.type or args.query or args.full):
         parser.error("--type, --query, and --full require --turn")
     if request.get("prompt") == "-":

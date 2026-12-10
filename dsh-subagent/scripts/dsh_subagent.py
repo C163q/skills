@@ -6,6 +6,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import sys
 import time
@@ -17,6 +18,7 @@ KINDS = ("user", "assistant", "tool", "turn", "inbox", "route", "command", "skil
 TURN_EVENTS = {"turn/start", "step/start", "assistant/message", "step/end", "turn/end"}
 NS_PER_SECOND = 1_000_000_000
 HTTP_WAIT_SECONDS = 60
+COMMAND_NAME = re.compile(r"^/([a-z][a-z0-9_-]*)(?=$|[\t\n\r ])")
 
 
 class Client:
@@ -80,7 +82,7 @@ class Client:
         if not outcome["ok"]:
             error = outcome.get("error", {})
             raise RuntimeError(f"{method}: {error.get('code', 'error')} {error.get('message', '')}")
-        return outcome["value"]
+        return outcome.get("value")
 
     def state(self, session):
         return self.rpc("state", {"sessionId": session})
@@ -305,6 +307,18 @@ def context_usage(client, session):
     }
 
 
+def run_command(client, session, line, timeout):
+    try:
+        result = client.call("commands/execute", {
+            "agentId": session, "line": line, "submittedAttachments": [],
+        }, timeout=timeout)
+    except (OSError, http.client.HTTPException) as error:
+        raise RuntimeError(f"{error}. Check history --kind command before retrying") from error
+    if result is None:
+        raise RuntimeError(f"{line.split()[0]} is unavailable in this Session. Run commands")
+    return {"sessionId": session, **result}
+
+
 def handle(args, directory):
     path = directory / "session.json"
     if args.action == "start":
@@ -350,7 +364,10 @@ def handle(args, directory):
         return context_usage(client, session)
     if args.action == "skills":
         return {"sessionId": session, **client.remote("skills/list", {"sessionId": session})}
-    if args.action in ("send", "steer", "compact"):
+    if args.action == "commands":
+        return {"sessionId": session, "commands": client.call("commands/list", {"agentId": session})}
+    compacting = getattr(args, "command_name", None) == "compact"
+    if args.action in ("send", "steer", "command", "compact"):
         if saved.get("requestedModel") and not saved.get("selectedModel"):
             raise RuntimeError("The requested model has not been confirmed. Run select-model before submitting")
         if saved.get("requestedPreset") and (
@@ -364,7 +381,7 @@ def handle(args, directory):
             observed = request_turn(client, session, rid, cut)
             if observed["accepted"]:
                 return {"sessionId": session, "requestId": rid, "accepted": True, "alreadyAccepted": True}
-    if args.action in ("send", "select-model", "select-permissions", "compact"):
+    if args.action in ("send", "select-model", "select-permissions") or compacting:
         current = client.state(session)
         if current["running"] or current["queue"] or current["pendingInput"]:
             raise RuntimeError("The Session already has active or pending work. Check status")
@@ -372,17 +389,11 @@ def handle(args, directory):
             return select_model(path, client, saved, args)
         if args.action == "select-permissions":
             return select_permissions(path, client, saved, args.preset)
-        if args.action == "compact":
-            try:
-                result = client.call("commands/execute", {
-                    "agentId": session, "line": "/compact", "submittedAttachments": [],
-                }, timeout=args.timeout)
-            except (OSError, http.client.HTTPException) as error:
-                raise RuntimeError(f"{error}. Check history --kind command before retrying compaction") from error
-            if result is None:
-                raise RuntimeError("/compact is unavailable in this Session")
-            return {"sessionId": session, **result}
+        if compacting:
+            return run_command(client, session, args.line, args.timeout)
         return client.prompt(session, "queue", args.prompt, rid)
+    if args.action == "command":
+        return run_command(client, session, args.line, args.timeout)
     current = status(client, session)
     turn = current["turn"]
     if not current["running"] or not turn or turn["number"] != args.turn or turn["reason"] is not None:
@@ -421,9 +432,14 @@ def main():
     actions.add_parser("attach")
     actions.add_parser("context", help="show the DSH context pressure projection")
     actions.add_parser("skills", help="list skills available for explicit invocation")
+    actions.add_parser("commands", help="list host slash commands for this Session")
     compact = actions.add_parser("compact", help="run the idle Session's native /compact command")
-    compact.add_argument("--timeout", type=int, default=120, metavar="SECONDS",
-                         help="maximum HTTP wait in seconds (default: %(default)s)")
+    compact.set_defaults(line="/compact", command_name="compact")
+    command = actions.add_parser("command", help="run a DSH host slash command")
+    command.add_argument("line", help="complete command line, including the leading slash")
+    for action in (compact, command):
+        action.add_argument("--timeout", type=int, default=120, metavar="SECONDS",
+                            help="maximum HTTP wait in seconds (default: %(default)s)")
     h = actions.add_parser("history")
     h.add_argument("--limit", type=int, default=12, choices=range(1, 51), metavar="1-50")
     h.add_argument("--before", type=int)
@@ -434,8 +450,13 @@ def main():
     args = parser.parse_args()
     if args.action == "wait" and args.timeout <= 0:
         wait.error("--timeout must be a positive number of seconds")
-    if args.action == "compact" and args.timeout <= 0:
-        compact.error("--timeout must be a positive number of seconds")
+    if args.action in ("command", "compact") and args.timeout <= 0:
+        parser.error("--timeout must be a positive number of seconds")
+    if args.action == "command":
+        match = COMMAND_NAME.match(args.line)
+        if match is None:
+            command.error("expected a slash command at the beginning of the line")
+        args.command_name = match[1]
     if args.action == "start" and bool(args.provider) != bool(args.model):
         parser.error("--provider and --model must be supplied together")
     if getattr(args, "request_id", None) is not None and not args.request_id.strip():
@@ -453,14 +474,17 @@ def main():
         saved = json.loads((directory / "session.json").read_text(encoding="utf-8"))
         client = Client(saved["port"], saved["cookie"])
         result = wait_for_request(client, saved["sessionId"], args.request_id, args.timeout, args.full)
-    elif args.action in ("status", "history", "context", "skills"):
+    elif args.action in ("status", "history", "context", "skills", "commands") or (
+        args.action == "command" and args.command_name != "compact"
+    ):
+        # The host admits these commands. Keep the lock free for concurrent controls.
         result = handle(args, directory)
     else:
         with (directory / "controller.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             result = handle(args, directory)
     print(json.dumps(result, ensure_ascii=False))
-    if args.action == "compact" and result["result"]["kind"] == "error":
+    if args.action in ("command", "compact") and result["result"]["kind"] == "error":
         return 1
 
 
