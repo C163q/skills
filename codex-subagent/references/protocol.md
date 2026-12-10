@@ -25,9 +25,9 @@ codex app-server generate-json-schema --out "$schema_dir"
 jq -r '.oneOf[].properties.method.enum[]?' "$schema_dir/ClientRequest.json"
 ```
 
-Add `--experimental` to include methods gated by experimental API opt-in. Availability also depends on configuration, account entitlement, and thread state. Send the documented method and parameters as JSON-RPC. Text input to `turn/start` is a model prompt even when it starts with `/`. [App Server documentation](https://learn.chatgpt.com/docs/app-server)
+Add `--experimental` to include methods gated by experimental API opt-in. Send the documented method and parameters as JSON-RPC. Text input to `turn/start` is a model prompt even when it starts with `/`. [App Server documentation](https://learn.chatgpt.com/docs/app-server)
 
-For thread operations, use `thread/list` to find a saved thread, `thread/resume` to reopen it, `thread/fork` to branch it, or `thread/archive` to archive it. Use `thread/goal/get`, `thread/goal/set`, or `thread/goal/clear` for the native goal. Build a status view from `thread/read`, the thread's effective configuration, and `thread/tokenUsage/updated`. Clipboard copies, themes, and status-line rendering are client operations.
+For thread operations, use `thread/list` to find a saved thread, `thread/resume` to reopen it, `thread/fork` to branch it, or `thread/archive` to archive it. Use `thread/goal/get`, `thread/goal/set`, or `thread/goal/clear` for the native goal. Build a status view from `thread/read`, the thread's effective configuration, and `thread/tokenUsage/updated`.
 
 ## One turn at a time with `codex exec`
 

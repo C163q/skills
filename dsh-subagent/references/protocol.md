@@ -41,11 +41,13 @@ Send `commands/list` with `payload.args: {"agentId":"<sessionId>"}` for the Sess
 
 The gateway returns a successful RPC without `result.value` when the host cannot resolve the line. An admitted command returns `result.value.commandId` and `result.value.result`. Check the inner result's `kind` for handler success or error. After a transport failure, consult `command/run` and `command/done` in the Session log before retrying. The host catalog depends on the active profile, Session, and plugins. [DSH commands reference](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/interaction/commands/README.md)
 
-## Waiting and provider scope
+## Waiting
 
 `session/wait` takes `sessionId`, `timeoutMs`, optional exclusive `afterSeq`, and `maxMessages`. It returns a state snapshot and a reason of `idle`, `input-required`, or `timeout`. These describe the Session, so correlate a submitted prompt's `source.rpcId` to its claimed `user/message` and the enclosing `turn/start` and `turn/end`. The controller waits without the mutation lock and reports the target turn's durable outcome. Its optional answer is drawn from non-interrupted assistant text following that request in the same turn.
 
-The official dsh profile can attach a Session-log suffix to DeepSeek requests and can make a separate title-generation request. When the task calls for suppressing those two behaviors, save this overlay and pass `--patch /absolute/path/to/overlay.yml` to the server launch.
+## Suppressing auxiliary requests
+
+The official dsh profile can attach a Session-log suffix to DeepSeek requests and send a separate title-generation request. To disable both, save this overlay and pass `--patch /absolute/path/to/overlay.yml` to `dsh web`:
 
 ```yaml
 - id: session-log-deepseek
@@ -55,4 +57,4 @@ The official dsh profile can attach a Session-log suffix to DeepSeek requests an
   disabled: true
 ```
 
-The overlay still sends model-visible inputs to the configured endpoint. Keep unrelated files outside the delegated view and use the host's tool and network controls for actual restrictions. Confirm the selected route and the provider endpoint before sending restricted data.
+Model-visible inputs still go to the configured provider endpoint.

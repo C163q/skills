@@ -13,7 +13,7 @@ Launch `agy acp --stdio --sandbox` (adding `--add-dir <path>` or `--dangerously-
 5. **Mid-turn steering**: sending another `session/prompt` on the same `sessionId` while a turn is active injects the new user message immediately without cancelling in-flight tools. The ACP server resolves the earlier `session/prompt` request immediately with `stopReason: "end_turn"` and hands turn completion ownership to the new request ID. Track the latest in-flight prompt request ID and ignore superseded handoff responses.
 6. **Cancellation**: send the JSON-RPC notification `{"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": "..."}}` (no `id`). The active `session/prompt` (including after prior steers) resolves promptly with `stopReason: "cancelled"`, leaving the session warm for follow-ups. Call `session/close` before exiting when idle.
 
-Subscribe to `session/update` before `session/new` or `session/resume` and keep the latest `available_commands_update.availableCommands` for that session ID. The initial update can arrive before the session response. For an advertised command, send a text block beginning with `/name` and its arguments through `session/prompt`. Treat the result as a turn. [ACP slash command documentation](https://agentclientprotocol.com/protocol/v1/slash-commands)
+Register the `session/update` handler before `session/new` or `session/resume` and keep the latest `available_commands_update.availableCommands` for that session ID; the initial update can arrive before the session response. For an advertised command, send a text block beginning with `/name` and its arguments through `session/prompt`, and treat the result as a turn. [ACP slash command documentation](https://agentclientprotocol.com/protocol/v1/slash-commands)
 
 ## Headless `agy` CLI fallback
 
@@ -21,7 +21,7 @@ Use this when the harness can run background shell jobs but cannot maintain an A
 
 **Flag parsing gotcha:** `-p` / `--print` consumes the immediately following token as the prompt string. Always attach the prompt with `-p='...'` or place `-p '...'` after all other flags.
 
-Discover standalone print commands with `agy --output-format stream-json -p=/help`. Read `command.data.commands` from its `command_result` event, including any aliases. These local commands run in their own process. For example, `agy usage --json` reads account quota. Commands handled by the CLI, such as `/usage` and `/model`, are rejected as input to a persistent `--input-format stream-json` process. Agent-side commands such as `/compact` can also run in print mode even though the local help list omits them. [Antigravity headless documentation](https://antigravity.google/docs/cli/headless/)
+Discover standalone print commands with `agy --output-format stream-json -p=/help`. Read `command.data.commands` from its `command_result` event, including any aliases. These local commands run in their own process (for example, `agy usage --json` reads account quota). Commands handled by the CLI, such as `/usage` and `/model`, are rejected as input to a persistent `--input-format stream-json` process. Agent-side commands such as `/compact` can run in print mode even though local help omits them (for example, `agy --conversation "$session" --sandbox -p='/compact'` when no controller holds that conversation). [Antigravity headless documentation](https://antigravity.google/docs/cli/headless/)
 
 ### One turn at a time with `agy --output-format stream-json`
 
@@ -61,7 +61,7 @@ Write one NDJSON object per line to stdin:
 {"event": "user", "message": {"content": "First prompt"}}
 ```
 
-Note that `--input-format stream-json` queues subsequent stdin lines until the current turn finishes; it does **not** inject mid-turn. Use ACP (`agy acp`) for true mid-turn steering, or interrupt and `--conversation`-resume when only `agy -p` is available.
+Streaming stdin (`--input-format stream-json`) queues prompts until the current turn ends. Use ACP (`agy acp`) for mid-turn steering, or interrupt and resume with `--conversation` when only `agy -p` is available.
 
 ## Inspecting and filtering saved transcripts
 
@@ -70,7 +70,7 @@ Both `agy acp` and `agy -p` persist every step continuously to:
 - Compact transcript: `~/.gemini/antigravity-cli/brain/<conversation-id>/.system_generated/logs/transcript.jsonl`
 - Full untruncated transcript (1-to-1 line aligned): `~/.gemini/antigravity-cli/brain/<conversation-id>/.system_generated/logs/transcript_full.jsonl`
 
-Step types are `USER_INPUT`, `PLANNER_RESPONSE` (with `content`, `thinking`, and/or `tool_calls`), `GENERIC` (tool results), and `SYSTEM_MESSAGE`. Filter locally with `jq` before bringing text into the parent context, for example to read only assistant replies matching a keyword:
+Controller `history --type` accepts `user`, `assistant`, `thinking`, `tool_call`, `tool_result`, `system`, and `checkpoint` (defaulting to `user` and `assistant`). In the raw transcript, step types are `USER_INPUT`, `PLANNER_RESPONSE` (with `content`, `thinking`, and/or `tool_calls`), `GENERIC` (tool results), and `SYSTEM_MESSAGE`. Filter locally with `jq` before bringing text into the parent context, for example to read only assistant replies matching a keyword:
 
 ```sh
 jq -r 'select(.type == "PLANNER_RESPONSE" and (.content // "" | test("parser"; "i"))) | {step: .step_index, content}' \
