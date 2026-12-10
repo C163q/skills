@@ -13,7 +13,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import uuid4
 
 
-KINDS = ("user", "assistant", "tool", "turn", "inbox", "route")
+KINDS = ("user", "assistant", "tool", "turn", "inbox", "route", "command", "skill", "compaction")
 TURN_EVENTS = {"turn/start", "step/start", "assistant/message", "step/end", "turn/end"}
 NS_PER_SECOND = 1_000_000_000
 HTTP_WAIT_SECONDS = 60
@@ -62,10 +62,13 @@ class Client:
         return self.remote(f"session/{name}", request, timeout)
 
     def remote(self, method, request, timeout=15):
+        return self.call(method, {"request": request}, timeout)
+
+    def call(self, method, args, timeout=15):
         rid = str(uuid4())
         code, _, body = self.request("POST", f"/api/{method}", {
             "type": "client-request", "rpcId": rid, "method": method,
-            "payload": {"args": {"request": request}},
+            "payload": {"args": args},
         }, timeout=timeout)
         if code != 200:
             hint = ". Use attach after restarting dsh" if code == 401 else ""
@@ -120,6 +123,14 @@ def project(event):
     if kind == "user/message" and data["source"]["kind"] in ("user", "retry"):
         yield {**row, "kind": "user", "requestId": data["source"].get("rpcId"),
                "text": message_text(data["content"])}
+    elif kind == "user/message" and data["source"]["kind"] == "skill-invocation":
+        yield {**row, "kind": "skill", "text": data["source"]["name"]}
+    elif kind in ("command/run", "command/done"):
+        yield {**row, "kind": "command", "commandId": data["commandId"],
+               "outcome": data.get("kind"), "text": data.get("text") or data.get("name") or ""}
+    elif kind in ("compaction/start", "compaction/end"):
+        yield {**row, "kind": "compaction", "compactionId": data.get("compactionId"),
+               "commandId": data.get("sourceCommandId"), "text": data.get("error") or ""}
     elif kind == "assistant/message":
         content = data["message"]["content"]
         if text := message_text(content):
@@ -174,7 +185,7 @@ def history(client, session, args):
     query = (args.query or "").casefold()
     rows = [row for event in events for row in project(event) if row["kind"] in kinds
             and any(query in (row.get(key) or "").casefold()
-                    for key in ("text", "tool", "requestId", "provider", "model"))]
+                    for key in ("text", "tool", "requestId", "provider", "model", "commandId"))]
     return {"throughSeq": page["cursor"], "nextBeforeSeq": events[0]["seq"] if page["hasMore"] and events else None,
             "data": rows if args.full else [shorten(row) for row in rows]}
 
@@ -270,9 +281,28 @@ def select_permissions(path, client, saved, preset):
     return {"sessionId": saved["sessionId"], "selectedPreset": preset}
 
 
-def current_preset(client, session):
+def projections(client, session):
     projection = client.rpc("projections", {"sessionId": session}) or {}
-    return projection.get("values", {}).get("permissions", {}).get("currentValue")
+    return projection.get("values", {})
+
+
+def current_preset(client, session):
+    return projections(client, session).get("permissions", {}).get("currentValue")
+
+
+def context_usage(client, session):
+    values = projections(client, session)
+    pressure = values.get("contextPressure") or {}
+    used = pressure.get("projectedTokens", pressure.get("pressureTokens"))
+    window = pressure.get("contextWindow")
+    return {
+        "sessionId": session,
+        "context": {
+            **pressure, "usedTokens": used,
+            "percentUsed": round(100 * used / window, 2) if used is not None and window else None,
+            "breakdown": values.get("contextBreakdown"),
+        } if pressure else None,
+    }
 
 
 def handle(args, directory):
@@ -316,20 +346,25 @@ def handle(args, directory):
         return {**current, **{key: saved[key] for key in ("requestedModel", "selectedModel") if key in saved}}
     if args.action == "history":
         return history(client, session, args)
-    if args.action in ("send", "steer"):
+    if args.action == "context":
+        return context_usage(client, session)
+    if args.action == "skills":
+        return {"sessionId": session, **client.remote("skills/list", {"sessionId": session})}
+    if args.action in ("send", "steer", "compact"):
         if saved.get("requestedModel") and not saved.get("selectedModel"):
             raise RuntimeError("The requested model has not been confirmed. Run select-model before submitting")
         if saved.get("requestedPreset") and (
             not saved.get("selectedPreset") or current_preset(client, session) != saved["selectedPreset"]
         ):
             raise RuntimeError("The requested permission preset is unconfirmed or changed. Check status and select-permissions")
+    if args.action in ("send", "steer"):
         rid = args.request_id or str(uuid4())
         if args.request_id:
             cut = client.state(session)["cursor"]
             observed = request_turn(client, session, rid, cut)
             if observed["accepted"]:
                 return {"sessionId": session, "requestId": rid, "accepted": True, "alreadyAccepted": True}
-    if args.action in ("send", "select-model", "select-permissions"):
+    if args.action in ("send", "select-model", "select-permissions", "compact"):
         current = client.state(session)
         if current["running"] or current["queue"] or current["pendingInput"]:
             raise RuntimeError("The Session already has active or pending work. Check status")
@@ -337,6 +372,16 @@ def handle(args, directory):
             return select_model(path, client, saved, args)
         if args.action == "select-permissions":
             return select_permissions(path, client, saved, args.preset)
+        if args.action == "compact":
+            try:
+                result = client.call("commands/execute", {
+                    "agentId": session, "line": "/compact", "submittedAttachments": [],
+                }, timeout=args.timeout)
+            except (OSError, http.client.HTTPException) as error:
+                raise RuntimeError(f"{error}. Check history --kind command before retrying compaction") from error
+            if result is None:
+                raise RuntimeError("/compact is unavailable in this Session")
+            return {"sessionId": session, **result}
         return client.prompt(session, "queue", args.prompt, rid)
     current = status(client, session)
     turn = current["turn"]
@@ -374,6 +419,11 @@ def main():
     actions.add_parser("interrupt").add_argument("turn", type=int)
     actions.add_parser("status")
     actions.add_parser("attach")
+    actions.add_parser("context", help="show the DSH context pressure projection")
+    actions.add_parser("skills", help="list skills available for explicit invocation")
+    compact = actions.add_parser("compact", help="run the idle Session's native /compact command")
+    compact.add_argument("--timeout", type=int, default=120, metavar="SECONDS",
+                         help="maximum HTTP wait in seconds (default: %(default)s)")
     h = actions.add_parser("history")
     h.add_argument("--limit", type=int, default=12, choices=range(1, 51), metavar="1-50")
     h.add_argument("--before", type=int)
@@ -384,6 +434,8 @@ def main():
     args = parser.parse_args()
     if args.action == "wait" and args.timeout <= 0:
         wait.error("--timeout must be a positive number of seconds")
+    if args.action == "compact" and args.timeout <= 0:
+        compact.error("--timeout must be a positive number of seconds")
     if args.action == "start" and bool(args.provider) != bool(args.model):
         parser.error("--provider and --model must be supplied together")
     if getattr(args, "request_id", None) is not None and not args.request_id.strip():
@@ -401,16 +453,20 @@ def main():
         saved = json.loads((directory / "session.json").read_text(encoding="utf-8"))
         client = Client(saved["port"], saved["cookie"])
         result = wait_for_request(client, saved["sessionId"], args.request_id, args.timeout, args.full)
+    elif args.action in ("status", "history", "context", "skills"):
+        result = handle(args, directory)
     else:
         with (directory / "controller.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             result = handle(args, directory)
     print(json.dumps(result, ensure_ascii=False))
+    if args.action == "compact" and result["result"]["kind"] == "error":
+        return 1
 
 
 if __name__ == "__main__":
     os.umask(0o077)
     try:
-        main()
+        sys.exit(main())
     except (OSError, http.client.HTTPException, RuntimeError, ValueError, KeyError) as error:
         sys.exit(str(error))

@@ -1,1 +1,11 @@
 .tmp/
+
+# Python and lint caches
+__pycache__/
+*.pyc
+.ruff_cache/
+
+# Private runtime state created by the subagent examples
+codex-agent.??????/
+dsh-agent.??????/
+agy-agent.??????/

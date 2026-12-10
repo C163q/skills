@@ -59,6 +59,12 @@ Pass `--permission-preset NAME` to select a dsh preset before submitting the fir
 | Cancel the running turn | `interrupt "$turn"` |
 | Reconnect to the saved Session after a restart | `attach` |
 
+## Compact context or invoke a skill
+
+- Run `context` to read dsh's context-pressure projection. It uses the projected input tokens for the next request when available and the last provider-reported input tokens otherwise. It also reports the window and a heuristic breakdown. A null value means the measurement is unavailable.
+- Run `compact` when the Session is idle. It invokes the host's native `/compact` with no arguments and waits for the command result. Inspect `result.kind` and `result.text`. On an error or timeout, inspect `history --kind command --kind compaction --full` before retrying. Some providers manage compression themselves and reject manual compaction. The Web composer also supports `/compact` directly. A `send '/compact'` call submits a regular prompt.
+- Run `skills` to list skills available for explicit invocation, including user-only skills. Send `/skill-name` as a whitespace-delimited token in a direct user prompt. For example, put `/release-check /style-guide` on the first line and the task on the next line using stdin. The Session accepts those tokens elsewhere in the prompt too. Keep punctuation away from the token. Check `history --kind skill` for a record of the skills the host injected.
+
 Only `reason: completed` reports a normal turn end. Use the returned answer, or check history if the result has no text. Other terminal outcomes include `aborted`, `error`, and `max-tokens`. After uncertain prompt submission, check `wait` or `history --kind inbox --query "$request_id"`. Reuse the original ID with `--request-id` only for the same submission. If `start` created the Session but model selection failed, run `select-model` and then `send` the original prompt. The controller blocks submissions while an explicit selection is unconfirmed.
 
 `pendingInput` tells you whether a pending interaction is an approval or a question. Use the owner Web UI for the details and to accept or deny the exact request. After an answer, wait again with the original request ID. If a permission preset selection failed or changed in the UI, check `status` and confirm the intended preset with `select-permissions` while the Session is idle before submitting again.

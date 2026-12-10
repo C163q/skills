@@ -39,6 +39,12 @@ Optional flags on `start` include `--model <id>` (from `agy models`), `--effort 
 | Reopen the saved session after the controller exits | `attach` |
 | Shut down the idle controller and keep the saved session | `close` |
 
+## Compact context or invoke a skill
+
+- Run `context` to read the latest ACP usage update without sending a prompt. It reports used tokens, the window, and their percentage. A null sample means no reading has arrived. Interactive `agy` offers a detailed `/context` panel. Through ACP, `send '/context'` submits a regular prompt.
+- Send `'/compact'` on its own when the session is idle. Wait for the returned turn ID and check `history --turn "$turn" --type checkpoint` for a saved checkpoint. In headless CLI mode, use `agy --conversation "$session" --sandbox -p='/compact'` when no controller is using that conversation.
+- Invoke an installed skill with `/skill-name` at the beginning of the prompt. For more than one, put the names on the first line separated by spaces and start the task on the next line. Use stdin for a multiline prompt. A single name also accepts the task after a space on the same line. A name after ordinary prose or followed by attached punctuation can reach the model as ordinary text. In interactive `agy`, type `/` to search for commands and skills, or run `/skills` to browse skills. ACP clients can inspect the `available_commands_update` notification for the agent's advertised names.
+
 Delegate only the authorized inputs and carry over the task's constraints. The local controller sends model-visible input to Antigravity's configured model provider. For an excerpt-only task, pass the excerpt and restrict the workspace and tools to the authorized data. A file-write policy alone does not control reads or provider traffic. If a required interactive action cannot be handled by this controller, identify the blocker for the user.
 
 If `wait` returns `reason: approval-required`, show the user the requested action and target from `pendingApprovals`. Answer using that request's `id` and the user's decision, then continue waiting for the same turn. Manual answers select one-time ACP options. If agy offers no one-time approval, the controller rejects `allow`. Use current IDs from `status` after cancellation or reconnect.

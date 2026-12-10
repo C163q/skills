@@ -23,7 +23,7 @@ TIMEOUT = 45
 NS_PER_SECOND = 1_000_000_000
 MODES = ("plan", "default", "accept-edits", "auto")
 EFFORTS = ("low", "medium", "high", "xhigh")
-ITEM_TYPES = ("user", "assistant", "thinking", "tool_call", "tool_result", "system")
+ITEM_TYPES = ("user", "assistant", "thinking", "tool_call", "tool_result", "system", "checkpoint")
 USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
 
 
@@ -111,10 +111,10 @@ def record_to_items(record):
             "createdAt": created_at,
             "text": record.get("content", ""),
         })
-    elif rtype == "SYSTEM_MESSAGE":
+    elif rtype in ("SYSTEM_MESSAGE", "CHECKPOINT"):
         items.append({
             "step": step,
-            "type": "system",
+            "type": "checkpoint" if rtype == "CHECKPOINT" else "system",
             "createdAt": created_at,
             "text": record.get("content", ""),
         })
@@ -737,6 +737,16 @@ class Broker:
         current = self.status()
         if action in ("status", "attach"):
             return current
+        if action == "context":
+            window = current.get("contextWindow")
+            used, size = (window.get("used"), window.get("size")) if window else (None, None)
+            return {
+                "sessionId": self.session_id,
+                "context": {
+                    "usedTokens": used, "contextWindow": size,
+                    "percentUsed": round(100 * used / size, 2) if used is not None and size else None,
+                } if window else None,
+            }
         if action == "turn-status":
             turn = self.turn_status(request["turn"])
             pending = [approval for approval in current["pendingApprovals"] if approval["turnId"] == turn["id"]]
@@ -911,6 +921,7 @@ def cli(argv):
     approve.add_argument("decision", choices=("allow", "deny"))
     for action in ("status", "attach", "close"):
         commands.add_parser(action)
+    commands.add_parser("context", help="show the latest Antigravity ACP context usage sample")
 
     wait = commands.add_parser("wait", help="wait for one accepted turn")
     wait.add_argument("--turn", required=True, help="turn ID returned by start or send")

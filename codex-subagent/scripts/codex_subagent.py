@@ -167,10 +167,13 @@ class Broker:
     def __init__(self, state):
         self.record_path = state / "thread.json"
         self.thread_id = None
+        self.cwd = None
         self.configuration = None
         self.permissions = {}
         self.pending_approvals = {}
         self.turn = None
+        self.context_usage = None
+        self.turn_started = threading.Event()
         self.progress = OrderedDict()
         self.events_lock = threading.Lock()
         self.closed = False
@@ -186,12 +189,13 @@ class Broker:
             if saved["codexHome"] != codex_home():
                 raise RuntimeError("Attach using the same CODEX_HOME as the original session")
             self.thread_id = saved["threadId"]
+            self.cwd = saved["cwd"]
             expected = saved.get("configuration", {})
             self.permissions = {"approvalPolicy": saved.get("approvalPolicy", "never"),
                                 "approvalsReviewer": saved.get("approvalsReviewer", "user"),
                                 "sandbox": saved["sandbox"]}
             resumed = self.rpc.call("thread/resume", {
-                "threadId": self.thread_id, "cwd": saved["cwd"], "excludeTurns": True,
+                "threadId": self.thread_id, "cwd": self.cwd, "excludeTurns": True,
                 **self.permissions,
                 **configuration_params(expected),
             })
@@ -252,6 +256,15 @@ class Broker:
         if params.get("threadId") != self.thread_id:
             return
         with self.events_lock:
+            if method == "thread/tokenUsage/updated":
+                usage = params["tokenUsage"]
+                used = usage["last"]["totalTokens"]
+                window = usage.get("modelContextWindow")
+                self.context_usage = {
+                    "turnId": params["turnId"], "usedTokens": used, "contextWindow": window,
+                    "percentUsed": round(100 * used / window, 2) if window else None,
+                }
+                return
             if method == "serverRequest/resolved":
                 for key, (wire_id, _) in list(self.pending_approvals.items()):
                     if wire_id == params["requestId"]:
@@ -261,6 +274,7 @@ class Broker:
                 if method == "turn/started":
                     self.progress.clear()
                 self.turn = turn_summary(params["turn"])
+                self.turn_started.set()
                 if method == "turn/completed":
                     for key, (_, approval) in list(self.pending_approvals.items()):
                         if approval["turnId"] == self.turn["id"]:
@@ -270,6 +284,8 @@ class Broker:
                 return
             if method in ("item/started", "item/completed"):
                 item = params["item"]
+                if method == "item/completed" and item["type"] == "contextCompaction":
+                    self.context_usage = None
                 if item["type"] not in ITEM_TYPES[1:]:
                     return
                 key, summary = item["id"], item_summary(item)
@@ -293,8 +309,29 @@ class Broker:
                     "pendingApprovals": [approval for _, approval in self.pending_approvals.values()],
                     "progress": list(self.progress.values())}
 
-    def start_turn(self, prompt):
-        response = self.rpc.call("turn/start", {"threadId": self.thread_id, "input": text_input(prompt)})
+    def skills(self, cwd):
+        result = self.rpc.call("skills/list", {"cwds": [cwd]})
+        if len(result["data"]) != 1:
+            raise RuntimeError(f"Codex did not return a skill catalog for {cwd}")
+        return result["data"][0]
+
+    def prompt_input(self, request, cwd):
+        prompt = request["prompt"]
+        names = list(dict.fromkeys(request.get("skill") or []))
+        if not names:
+            return text_input(prompt)
+        available = self.skills(cwd)["skills"]
+        items = []
+        for name in names:
+            paths = {s["path"] for s in available if s["name"] == name and s["enabled"]}
+            if len(paths) != 1:
+                raise RuntimeError(f"Expected one enabled Codex skill named {name!r}, found {len(paths)}. Run skills")
+            items.append({"type": "skill", "name": name, "path": paths.pop()})
+        markers = " ".join(f"${name}" for name in names)
+        return [*text_input(f"{markers}\n{prompt}"), *items]
+
+    def start_turn(self, turn_input):
+        response = self.rpc.call("turn/start", {"threadId": self.thread_id, "input": turn_input})
         turn = turn_summary(response["turn"])
         with self.events_lock:
             # A notification can arrive before the RPC response.
@@ -303,6 +340,15 @@ class Broker:
                 self.turn = turn
         return {"threadId": self.thread_id, "configuration": self.configuration, "turn": turn,
                 "permissions": self.permissions}
+
+    def compact(self, previous):
+        self.turn_started.clear()
+        self.rpc.call("thread/compact/start", {"threadId": self.thread_id})
+        self.turn_started.wait(timeout=5)
+        turn = self.status()["turn"]
+        if not turn or (previous and turn["id"] == previous["id"]):
+            raise RuntimeError("Compaction accepted but no new turn was observed. Check status and history before retrying")
+        return {"threadId": self.thread_id, "turn": turn}
 
     def history(self, request):
         params = {"threadId": self.thread_id, "limit": request["limit"], "sortDirection": "desc"}
@@ -351,6 +397,7 @@ class Broker:
                 "approvalsReviewer": "auto_review" if auto_review else "user",
             }
             settings = {"cwd": request["cwd"], **permissions}
+            turn_input = self.prompt_input(request, settings["cwd"])
             expected = {"model": request.get("model"), "reasoningEffort": request.get("effort")}
             configuration_overrides = configuration_params(expected)
             if expected["model"] is not None:
@@ -366,14 +413,20 @@ class Broker:
             }))
             tmp.replace(self.record_path)
             self.thread_id = thread_id
+            self.cwd = settings["cwd"]
             self.configuration = configuration
             self.permissions = permissions
-            return self.start_turn(request["prompt"])
+            return self.start_turn(turn_input)
         if not self.thread_id:
             raise RuntimeError("No thread yet. Use start")
         current = self.status()
         if action in ("status", "attach"):
             return current
+        if action == "context":
+            with self.events_lock:
+                return {"threadId": self.thread_id, "context": self.context_usage}
+        if action == "skills":
+            return {"threadId": self.thread_id, **self.skills(self.cwd)}
         if action == "turn-status":
             turn = self.turn_status(request["turn"])
             pending = [approval for approval in current["pendingApprovals"] if approval.get("turnId") == turn["id"]]
@@ -383,10 +436,12 @@ class Broker:
         if action == "history":
             return self.history(request)
         active = current["turn"] and current["turn"]["status"] == "inProgress"
-        if action in ("send", "close") and active:
+        if action in ("send", "close", "compact") and active:
             raise RuntimeError("A turn is active. Wait, steer, or interrupt it first")
         if action == "send":
-            return self.start_turn(request["prompt"])
+            return self.start_turn(self.prompt_input(request, self.cwd))
+        if action == "compact":
+            return self.compact(current["turn"])
         if action == "close":
             self.closed = True
             return {"closed": True}
@@ -506,7 +561,10 @@ def cli(argv):
     start.add_argument("--effort", help="reasoning effort value supported by the selected model")
     steer = commands.add_parser("steer")
     steer.add_argument("turn", help="expected active turn ID from status")
-    for command in (start, commands.add_parser("send"), steer):
+    send = commands.add_parser("send")
+    for command in (start, send):
+        command.add_argument("--skill", action="append", metavar="NAME", help="explicitly load an enabled Codex skill")
+    for command in (start, send, steer):
         command.add_argument("prompt", help="text to send, or - to read standard input")
     commands.add_parser("interrupt").add_argument("turn", help="active turn ID from status")
     approve = commands.add_parser("approve", help="answer an exact pending approval")
@@ -514,6 +572,9 @@ def cli(argv):
     approve.add_argument("decision", choices=("allow", "deny"))
     for action in ("status", "attach", "close"):
         commands.add_parser(action)
+    commands.add_parser("context", help="show the latest App Server context usage sample")
+    commands.add_parser("skills", help="list skills discovered for this thread's workspace")
+    commands.add_parser("compact", help="start native compaction in the idle thread")
     wait = commands.add_parser("wait", help="wait for one accepted turn")
     wait.add_argument("--turn", required=True, help="turn ID returned by start or send")
     wait.add_argument("--timeout", type=int, default=45, metavar="SECONDS",
