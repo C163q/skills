@@ -36,6 +36,10 @@ For steering, inspect `agent/inbox/spliced` for `target: next-step` and the matc
 
 `dsh headless --json` is a different surface for one invocation at a time. It can resume saved Sessions with `--session-id` and uses the invocation directory for workspace matching. To steer or cancel a live turn without stopping the server, use the Web Session API above.
 
+## MCP form support
+
+At DeepSeek Harness revision `da0d984253`, `packages/mcp/mcp-client/src/connection.ts` initializes the MCP client with `capabilities: {}`. It does not register a form handler. The Web controller cannot answer an MCP request that the harness never receives. When checking another version, verify the client's `elicitation.form` capability, its handling of server input requests, and the interactive reply channel before relying on `pendingInput` for MCP forms.
+
 ## Host slash commands
 
 Send `commands/list` with `payload.args: {"agentId":"<sessionId>"}` for the Session's effective host command descriptors. Send `commands/execute` with `payload.args: {"agentId":"<sessionId>","line":"/acp","submittedAttachments":[]}` for a text-only invocation. Use the catalog names as returned by the host. The slash must be the first character.

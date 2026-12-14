@@ -73,6 +73,10 @@ For supervised work, connect the owner Web UI to the same server before submitti
 - **Interactive approvals and questions**: if `wait` returns `input-required`, inspect `pendingInput` and handle the exact approval or question in the owner Web UI attached to that server (or report the blocker to the user; the Python controller does not answer interactive prompts), then wait again with the same `requestId`.
 - **Steer and interrupt**: pass `turn.number` from `status`. Because a turn can finish between checking `status` and admission, check `history` to confirm which turn received the steer or ended `aborted`. Cancellation keeps pending inbox entries and completed edits.
 
+### MCP form limitation
+
+The inspected DSH Web profile does not advertise MCP form elicitation. Its owner UI handles DSH approvals and questions. If a tool requires a server-issued form, changing the sandbox preset or answering a DSH approval cannot supply it. Report the missing capability and use a form-capable client only when authorized. Do not substitute a permanent grant or pass the answer through the prompt.
+
 ## Optional commands, compaction, and skills
 
 - **Host slash commands**: run `commands` to list registered Session commands and argument hints; execute one with `command '/name ...'` (leading slash required). Handler errors exit nonzero with JSON output. Check `history --kind command` after a timeout before retrying. See the [Web Session API reference](references/protocol.md#host-slash-commands) for gateway semantics.

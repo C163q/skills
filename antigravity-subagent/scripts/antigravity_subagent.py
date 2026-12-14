@@ -5,6 +5,7 @@ from collections import OrderedDict
 from contextlib import suppress
 import fcntl
 import json
+import math
 import os
 from pathlib import Path
 import queue
@@ -20,11 +21,57 @@ from uuid import uuid4
 
 
 TIMEOUT = 45
+SESSION_TIMEOUT = 150
+# Initialize, create/resume, then configure mode, model and effort.
+STARTUP_TIMEOUT = SESSION_TIMEOUT + 4 * TIMEOUT + 5
 NS_PER_SECOND = 1_000_000_000
 MODES = ("plan", "default", "accept-edits", "auto")
 EFFORTS = ("low", "medium", "high", "xhigh")
 ITEM_TYPES = ("user", "assistant", "thinking", "tool_call", "tool_result", "system", "checkpoint")
 USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
+
+
+def form_response(schema, decision, content):
+    if decision in ("decline", "cancel") and content is None:
+        return {"action": decision}
+    if decision != "accept" or not isinstance(content, dict):
+        raise ValueError("Only accept takes content and requires an explicit JSON object")
+    fields = schema.get("properties", {})
+    if not isinstance(fields, dict) or not set(content) <= fields.keys():
+        raise ValueError("Unexpected form fields")
+    required = schema.get("required") or []
+    if not isinstance(required, list) or not all(isinstance(key, str) and key in content for key in required):
+        raise ValueError("Missing required form fields")
+    for key, value in content.items():
+        field = fields[key]
+        kind = field.get("type") if isinstance(field, dict) else None
+        if kind == "string":
+            choices = field.get("enum")
+            valid = isinstance(value, str) and (choices is None or isinstance(choices, list) and value in choices)
+            options = field.get("oneOf")
+            if options is not None:
+                valid = valid and isinstance(options, list) and any(
+                    isinstance(item, dict) and item.get("const") == value for item in options
+                )
+        elif kind == "boolean":
+            valid = isinstance(value, bool)
+        elif kind in ("integer", "number"):
+            valid = type(value) is int or (kind == "number" and isinstance(value, float) and math.isfinite(value))
+        elif kind == "array":
+            items = field.get("items") or {}
+            if not isinstance(items, dict):
+                raise ValueError("Invalid multi-select schema")
+            choices = items.get("enum")
+            if choices is None and isinstance(items.get("anyOf"), list):
+                choices = [item.get("const") for item in items["anyOf"] if isinstance(item, dict)]
+            valid = isinstance(value, list) and isinstance(choices, list) and all(
+                isinstance(v, str) and v in choices for v in value
+            )
+        else:
+            valid = False
+        if not valid:
+            raise ValueError(f"Invalid value for form field {key!r}")
+    return {"action": decision, "content": content}
 
 
 def preview(text, limit=800):
@@ -176,7 +223,7 @@ def atomic_write_json(path, payload):
 
 
 class AcpProcess:
-    def __init__(self, extra_args, cwd, on_notify, on_prompt_response, on_permission, on_exit):
+    def __init__(self, extra_args, cwd, on_notify, on_prompt_response, on_permission, on_form, on_exit):
         cmd = ["agy", "acp", "--stdio"] + extra_args
         self.process = subprocess.Popen(
             cmd,
@@ -185,6 +232,7 @@ class AcpProcess:
             text=True,
             encoding="utf-8",
             cwd=cwd,
+            env={**os.environ, "PWD": cwd},
         )
         self.writer = threading.Lock()
         self.pending_lock = threading.Lock()
@@ -194,6 +242,7 @@ class AcpProcess:
         self.on_notify = on_notify
         self.on_prompt_response = on_prompt_response
         self.on_permission = on_permission
+        self.on_form = on_form
         self.on_exit = on_exit
         self.reader = threading.Thread(target=self._read, daemon=True)
         self.reader.start()
@@ -249,8 +298,9 @@ class AcpProcess:
                     continue
                 message = json.loads(line)
                 if "method" in message and "id" in message:
-                    if message["method"] == "session/request_permission":
-                        result = self.on_permission(message["id"], message.get("params") or {})
+                    handlers = {"session/request_permission": self.on_permission, "elicitation/create": self.on_form}
+                    if message["method"] in handlers:
+                        result = handlers[message["method"]](message["id"], message.get("params") or {})
                         if result is not None:
                             self.write({"jsonrpc": "2.0", "id": message["id"], "result": result})
                     else:
@@ -317,6 +367,7 @@ class Broker:
         self.superseded_prompt_ids = set()
         self.progress = OrderedDict()
         self.pending_approvals = {}
+        self.pending_forms = {}
         self.live_agent_text = ""
         self.live_thought_text = ""
         self.recorded_turns = []
@@ -424,11 +475,12 @@ class Broker:
             on_notify=self.notify,
             on_prompt_response=self.on_prompt_response,
             on_permission=self.on_permission,
+            on_form=self.on_form,
             on_exit=self.on_acp_exit,
         )
         self.rpc.call("initialize", {
             "protocolVersion": 1,
-            "clientCapabilities": {},
+            "clientCapabilities": {"elicitation": {"form": {}}},
             "clientInfo": {"name": "antigravity_subagent_skill", "version": "1.0"},
         })
 
@@ -444,7 +496,7 @@ class Broker:
             "sessionId": self.session_id,
             "cwd": saved["cwd"],
             "mcpServers": [],
-        })
+        }, timeout=SESSION_TIMEOUT)
         self._apply_session_config(resumed, saved)
         records = read_transcript_records(saved["appDataDir"], self.session_id)
         turns = group_turns(records, self.recorded_turns)
@@ -466,6 +518,22 @@ class Broker:
         self.progress.move_to_end(key)
         while len(self.progress) > 12:
             self.progress.popitem(last=False)
+
+    def on_form(self, wire_id, params):
+        schema = params.get("requestedSchema")
+        with self.events_lock:
+            if (not self.session_id or params.get("sessionId") != self.session_id
+                    or not self.turn or self.turn["status"] != "inProgress"
+                    or self.settings.get("approvalPolicy") != "ask" or params.get("mode") != "form"
+                    or not isinstance(schema, dict) or schema.get("type", "object") != "object"
+                    or not isinstance(schema.get("properties", {}), dict)):
+                return {"action": "decline"}
+            key = str(uuid4())
+            self.pending_forms[key] = (wire_id, {
+                "id": key, "method": "elicitation/create", "sessionId": self.session_id, "turnId": self.turn["id"],
+                "toolCallId": params.get("toolCallId"), "message": params.get("message"), "requestedSchema": schema,
+            })
+        return None
 
     def on_permission(self, wire_id, params):
         if not self.session_id or params.get("sessionId") != self.session_id:
@@ -495,6 +563,20 @@ class Broker:
             return {"outcome": {"outcome": "selected", "optionId": chosen}}
         return {"outcome": {"outcome": "cancelled"}}
 
+    def answer_form(self, form_id, decision, content):
+        with self.events_lock:
+            pending = self.pending_forms.get(form_id)
+            if not pending:
+                raise RuntimeError("Form is no longer pending. Check status")
+            wire_id, form = pending
+            if not self.turn or self.turn["status"] != "inProgress" or form["turnId"] != self.turn["id"]:
+                del self.pending_forms[form_id]
+                raise RuntimeError("Form is no longer pending. Check status")
+            result = form_response(form["requestedSchema"], decision, content)
+            self.rpc.write({"jsonrpc": "2.0", "id": wire_id, "result": result})
+            del self.pending_forms[form_id]
+        return {"formId": form_id, "decision": decision}
+
     def answer_approval(self, approval_id, decision):
         with self.events_lock:
             pending = self.pending_approvals.get(approval_id)
@@ -513,6 +595,13 @@ class Broker:
         return {"approvalId": approval_id, "decision": decision}
 
     def notify(self, method, params):
+        if method == "$/cancel_request":
+            with self.events_lock:
+                for pending in (self.pending_approvals, self.pending_forms):
+                    for key, (wire_id, _) in list(pending.items()):
+                        if wire_id == params.get("requestId"):
+                            del pending[key]
+            return
         if method != "session/update":
             return
         session_id = params.get("sessionId")
@@ -582,6 +671,7 @@ class Broker:
                 return
             self.active_prompt_id = None
             self.pending_approvals.clear()
+            self.pending_forms.clear()
             if "error" in message:
                 err = message["error"]
                 detail = err.get("message") if isinstance(err, dict) else str(err)
@@ -601,6 +691,7 @@ class Broker:
     def on_acp_exit(self):
         with self.events_lock:
             self.pending_approvals.clear()
+            self.pending_forms.clear()
             if self.active_prompt_id is not None and self.turn and self.turn.get("status") == "inProgress":
                 self.active_prompt_id = None
                 self.turn["status"] = "failed"
@@ -625,6 +716,8 @@ class Broker:
 
     def _permissions(self):
         return {
+            "cwd": self.settings.get("cwd"),
+            "addDirs": self.settings.get("addDirs", []),
             "permissionPreset": self.current_mode,
             "requestedPreset": self.settings.get("mode"),
             "approvalPolicy": self.settings.get("approvalPolicy", "deny"),
@@ -644,6 +737,7 @@ class Broker:
                 "turn": dict(self.turn) if self.turn else None,
                 "progress": list(self.progress.values()),
                 "pendingApprovals": [approval for _, approval in self.pending_approvals.values()],
+                "pendingForms": [form for _, form in self.pending_forms.values()],
             }
             if self.title:
                 result["title"] = self.title
@@ -773,7 +867,8 @@ class Broker:
                 }
                 self.settings = settings
                 self._ensure_rpc(settings)
-                created = self.rpc.call("session/new", {"cwd": settings["cwd"], "mcpServers": []})
+                created = self.rpc.call("session/new", {"cwd": settings["cwd"], "mcpServers": []},
+                                        timeout=SESSION_TIMEOUT)
                 self.session_id = created["sessionId"]
                 self._apply_session_config(created, settings)
                 return self._begin_turn(request["prompt"])
@@ -812,7 +907,10 @@ class Broker:
         if action == "turn-status":
             turn = self.turn_status(request["turn"])
             pending = [approval for approval in current["pendingApprovals"] if approval["turnId"] == turn["id"]]
-            return {"sessionId": self.session_id, "turn": turn, "pendingApprovals": pending}
+            forms = [form for form in current["pendingForms"] if form["turnId"] == turn["id"]]
+            return {"sessionId": self.session_id, "turn": turn, "pendingApprovals": pending, "pendingForms": forms}
+        if action == "respond-form":
+            return self.answer_form(request["form"], request["decision"], request.get("content"))
         if action == "approve":
             return self.answer_approval(request["approval"], request["decision"])
         if action == "history":
@@ -873,6 +971,9 @@ class Broker:
                 self.rpc.write({"jsonrpc": "2.0", "id": wire_id,
                                 "result": {"outcome": {"outcome": "cancelled"}}})
             self.pending_approvals.clear()
+            for wire_id, _ in self.pending_forms.values():
+                self.rpc.write({"jsonrpc": "2.0", "id": wire_id, "result": {"action": "cancel"}})
+            self.pending_forms.clear()
         return {"sessionId": self.session_id, "turnId": current["turn"]["id"], "cancelSent": True}
 
 
@@ -929,7 +1030,8 @@ def ensure_broker(state):
 
 def exchange(state, request, start=False):
     child = ensure_broker(state) if start else None
-    deadline = time.monotonic() + TIMEOUT + 5
+    # Attach resumes before opening the socket. Start creates the session after connecting.
+    deadline = time.monotonic() + (STARTUP_TIMEOUT if start else TIMEOUT + 5)
     with socket.socket(socket.AF_UNIX) as client:
         while True:
             try:
@@ -941,7 +1043,7 @@ def exchange(state, request, start=False):
                 if (child and child.poll() is not None) or time.monotonic() >= deadline:
                     raise RuntimeError(f"Controller did not start. Inspect {state / 'broker.log'}") from None
                 time.sleep(0.1)
-        client.settimeout(2 * TIMEOUT + 5)
+        client.settimeout(STARTUP_TIMEOUT if start else 2 * TIMEOUT + 5)
         client.sendall((json.dumps(request, ensure_ascii=False) + "\n").encode("utf-8"))
         with client.makefile("rb") as response:
             line = response.readline()
@@ -959,6 +1061,8 @@ def wait_for_turn(state, turn_id, timeout):
         observed = exchange(state, {"action": "turn-status", "turn": turn_id})
         if observed["turn"]["status"] != "inProgress":
             return {**observed, "timedOut": False}
+        if observed.get("pendingForms"):
+            return {**observed, "timedOut": False, "reason": "form-required"}
         if observed.get("pendingApprovals"):
             return {**observed, "timedOut": False, "reason": "approval-required"}
         remaining = deadline - time.monotonic_ns()
@@ -974,8 +1078,8 @@ def cli(argv):
     commands = parser.add_subparsers(dest="action", required=True)
 
     start = commands.add_parser("start")
-    start.add_argument("--cwd", type=Path, default=Path.cwd())
-    start.add_argument("--add-dir", type=Path, action="append", default=[])
+    start.add_argument("--cwd", type=Path, default=Path.cwd(), help="primary ACP workspace and agy working directory")
+    start.add_argument("--add-dir", type=Path, action="append", default=[], help="additional workspace directory")
     modes = start.add_mutually_exclusive_group()
     modes.add_argument("--mode", choices=MODES, default="plan", help="ACP mode (default: plan)")
     modes.add_argument("--permission-preset", dest="mode", choices=MODES, help="alias for --mode")
@@ -996,6 +1100,10 @@ def cli(argv):
         command.add_argument("prompt", help="text to send, or - to read standard input")
 
     commands.add_parser("interrupt").add_argument("turn", help="active turn ID from status")
+    form = commands.add_parser("respond-form", help="answer a pending form with the user's decision")
+    form.add_argument("form", help="form ID returned by wait or status")
+    form.add_argument("decision", choices=("accept", "decline", "cancel"))
+    form.add_argument("content", nargs="?", help="JSON object for accept, or - to read it from stdin")
     approve = commands.add_parser("approve", help="answer an exact pending approval")
     approve.add_argument("approval", help="approval ID returned by wait or status")
     approve.add_argument("decision", choices=("allow", "deny"))
@@ -1023,6 +1131,11 @@ def cli(argv):
     history.add_argument("--cursor", help="opaque nextCursor from the preceding page")
 
     args = parser.parse_args(argv)
+    if args.action == "respond-form":
+        if (args.decision == "accept") != (args.content is not None):
+            form.error("provide a JSON object for accept only")
+        if args.content is not None:
+            args.content = json.loads(sys.stdin.read() if args.content == "-" else args.content)
     if args.action == "command" and not re.match(r"^/[^/\s]", args.line):
         command.error("expected a slash command at the beginning of the line")
     if args.action == "wait" and args.timeout <= 0:
@@ -1037,6 +1150,9 @@ def cli(argv):
     if args.action == "attach" and not (state / "session.json").is_file():
         parser.error("state has no saved session. Use start")
     if args.action == "start":
+        for directory in [args.cwd, *args.add_dir]:
+            if not directory.is_dir():
+                start.error(f"expected a workspace directory: {directory}")
         request["cwd"] = str(args.cwd.resolve(strict=True))
         request["add_dir"] = [str(p.resolve(strict=True)) for p in args.add_dir]
     if args.action == "history" and not args.turn and (args.type or args.query or args.full):

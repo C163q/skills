@@ -5,6 +5,7 @@ from collections import OrderedDict
 from contextlib import suppress
 import fcntl
 import json
+import math
 import os
 from pathlib import Path
 import queue
@@ -42,8 +43,52 @@ SANDBOX_TYPES = {"read-only": "readOnly", "workspace-write": "workspaceWrite",
 PROFILE_SANDBOXES = {":read-only": "read-only", ":workspace": "workspace-write",
                      ":danger-full-access": "danger-full-access"}
 APPROVAL_POLICIES = ("never", "on-request")
+MCP_ELICITATION = "mcpServer/elicitation/request"
 APPROVAL_METHODS = ("item/commandExecution/requestApproval", "item/fileChange/requestApproval",
                     "item/permissions/requestApproval")
+
+
+def form_response(schema, decision, content):
+    if decision in ("decline", "cancel") and content is None:
+        return {"action": decision}
+    if decision != "accept" or not isinstance(content, dict):
+        raise ValueError("Only accept takes content and requires an explicit JSON object")
+    fields = schema.get("properties", {})
+    if not isinstance(fields, dict) or not set(content) <= fields.keys():
+        raise ValueError("Unexpected form fields")
+    required = schema.get("required") or []
+    if not isinstance(required, list) or not all(isinstance(key, str) and key in content for key in required):
+        raise ValueError("Missing required form fields")
+    for key, value in content.items():
+        field = fields[key]
+        kind = field.get("type") if isinstance(field, dict) else None
+        if kind == "string":
+            choices = field.get("enum")
+            valid = isinstance(value, str) and (choices is None or isinstance(choices, list) and value in choices)
+            options = field.get("oneOf")
+            if options is not None:
+                valid = valid and isinstance(options, list) and any(
+                    isinstance(item, dict) and item.get("const") == value for item in options
+                )
+        elif kind == "boolean":
+            valid = isinstance(value, bool)
+        elif kind in ("integer", "number"):
+            valid = type(value) is int or (kind == "number" and isinstance(value, float) and math.isfinite(value))
+        elif kind == "array":
+            items = field.get("items") or {}
+            if not isinstance(items, dict):
+                raise ValueError("Invalid multi-select schema")
+            choices = items.get("enum")
+            if choices is None and isinstance(items.get("anyOf"), list):
+                choices = [item.get("const") for item in items["anyOf"] if isinstance(item, dict)]
+            valid = isinstance(value, list) and isinstance(choices, list) and all(
+                isinstance(v, str) and v in choices for v in value
+            )
+        else:
+            valid = False
+        if not valid:
+            raise ValueError(f"Invalid value for form field {key!r}")
+    return {"action": decision, "content": content}
 
 
 def preview(text):
@@ -212,6 +257,7 @@ class Broker:
         self.observed_permissions = None
         self.settings_updated = threading.Event()
         self.pending_approvals = {}
+        self.pending_forms = {}
         self.turn = None
         self.review_turn_id = None
         self.context_usage = None
@@ -329,10 +375,43 @@ class Broker:
         return {"threadId": self.thread_id, "permissionPreset": permission_preset(permissions),
                 "permissions": current}
 
+    def on_elicitation(self, wire_id, params):
+        schema = params.get("requestedSchema")
+        with self.events_lock:
+            active = self.turn and self.turn["status"] == "inProgress"
+            turn_id = params.get("turnId")
+            if turn_id is None and active:
+                turn_id = self.turn["id"]
+            if (self.permissions.get("approvalPolicy") != "on-request" or not active
+                    or turn_id != self.turn["id"] or params.get("mode") != "form"
+                    or not isinstance(schema, dict) or schema.get("type") != "object"
+                    or not isinstance(schema.get("properties"), dict)):
+                self.rpc.write({"id": wire_id, "result": {"action": "decline"}})
+                return True
+            key = str(uuid4())
+            entry = {"id": key, "method": MCP_ELICITATION, "threadId": self.thread_id, "turnId": turn_id,
+                     "serverName": params.get("serverName"), "message": params.get("message")}
+            meta = params.get("_meta")
+            # Codex asks for one tool invocation using an empty form. Never echo persistence metadata.
+            if isinstance(meta, dict) and "codex_approval_kind" in meta:
+                if (meta["codex_approval_kind"] != "mcp_tool_call" or not meta.get("tool_name")
+                        or schema["properties"] or schema.get("required")):
+                    self.rpc.write({"id": wire_id, "result": {"action": "decline"}})
+                    return True
+                entry.update(kind="mcp_tool_call", tool=meta.get("tool_name"), arguments=meta.get("tool_params"))
+                self.pending_approvals[key] = (wire_id, entry)
+            else:
+                self.pending_forms[key] = (wire_id, {**entry, "requestedSchema": schema})
+        return True
+
     def on_request(self, message):
         method, params = message["method"], message.get("params") or {}
+        if not self.thread_id or params.get("threadId") != self.thread_id:
+            return False
+        if method == MCP_ELICITATION:
+            return self.on_elicitation(message["id"], params)
         if (method not in APPROVAL_METHODS or self.permissions.get("approvalPolicy") != "on-request"
-                or not self.thread_id or params.get("threadId") != self.thread_id or not params.get("turnId")):
+                or not params.get("turnId")):
             return False
         fields = ("threadId", "turnId", "itemId", "command", "commandActions", "cwd", "reason",
                   "kind", "grantRoot", "networkApprovalContext", "additionalPermissions",
@@ -348,6 +427,20 @@ class Broker:
             self.pending_approvals[approval_id] = (message["id"], approval)
         return True
 
+    def answer_form(self, form_id, decision, content):
+        with self.events_lock:
+            pending = self.pending_forms.get(form_id)
+            if not pending:
+                raise RuntimeError("Form is no longer pending. Check status")
+            wire_id, form = pending
+            if not self.turn or self.turn["status"] != "inProgress" or form["turnId"] != self.turn["id"]:
+                del self.pending_forms[form_id]
+                raise RuntimeError("Form is no longer pending. Check status")
+            result = form_response(form["requestedSchema"], decision, content)
+            self.rpc.write({"id": wire_id, "result": result})
+            del self.pending_forms[form_id]
+        return {"formId": form_id, "decision": decision}
+
     def answer_approval(self, approval_id, decision):
         with self.events_lock:
             pending = self.pending_approvals.get(approval_id)
@@ -356,7 +449,9 @@ class Broker:
             wire_id, approval = pending
             if decision not in ("allow", "deny"):
                 raise RuntimeError("Decision must be allow or deny")
-            if approval["method"] == "item/permissions/requestApproval":
+            if approval["method"] == MCP_ELICITATION:
+                result = {"action": "accept", "content": {}} if decision == "allow" else {"action": "decline"}
+            elif approval["method"] == "item/permissions/requestApproval":
                 result = {"permissions": approval["permissions"] if decision == "allow" else {}, "scope": "turn"}
             else:
                 choice = "accept" if decision == "allow" else "decline"
@@ -389,9 +484,10 @@ class Broker:
                 }
                 return
             if method == "serverRequest/resolved":
-                for key, (wire_id, _) in list(self.pending_approvals.items()):
-                    if wire_id == params["requestId"]:
-                        del self.pending_approvals[key]
+                for pending in (self.pending_approvals, self.pending_forms):
+                    for key, (wire_id, _) in list(pending.items()):
+                        if wire_id == params["requestId"]:
+                            del pending[key]
                 return
             if method in ("turn/started", "turn/completed"):
                 turn = turn_summary(params["turn"])
@@ -399,14 +495,14 @@ class Broker:
                     # The inline review can report an internal start under a separate ID.
                     return
                 if method == "turn/started":
+                    if self.turn and self.turn["id"] != turn["id"]:
+                        self.clear_requests(self.turn["id"])
                     self.progress.clear()
                 self.turn = turn
                 self.turn_started.set()
                 if method == "turn/completed":
                     self.review_turn_id = None
-                    for key, (_, approval) in list(self.pending_approvals.items()):
-                        if approval["turnId"] == self.turn["id"]:
-                            del self.pending_approvals[key]
+                    self.clear_requests(turn["id"])
                 return
             if method == "item/started" and params["item"]["type"] == "enteredReviewMode":
                 self.review_turn_id = params["turnId"]
@@ -435,6 +531,12 @@ class Broker:
             if len(self.progress) > 12:
                 self.progress.popitem(last=False)
 
+    def clear_requests(self, turn_id):
+        for pending in (self.pending_approvals, self.pending_forms):
+            for key, (_, entry) in list(pending.items()):
+                if entry["turnId"] == turn_id:
+                    del pending[key]
+
     def status(self):
         with self.events_lock:
             permissions = self.observed_permissions or self.permissions
@@ -442,6 +544,7 @@ class Broker:
                     "permissions": permissions, "permissionPreset": permission_preset(permissions),
                     "requestedPreset": permission_preset(self.permissions),
                     "pendingApprovals": [approval for _, approval in self.pending_approvals.values()],
+                    "pendingForms": [form for _, form in self.pending_forms.values()],
                     "progress": list(self.progress.values())}
 
     def skills(self, cwd):
@@ -588,7 +691,10 @@ class Broker:
         if action == "turn-status":
             turn = self.turn_status(request["turn"])
             pending = [approval for approval in current["pendingApprovals"] if approval.get("turnId") == turn["id"]]
-            return {"threadId": self.thread_id, "turn": turn, "pendingApprovals": pending}
+            forms = [form for form in current["pendingForms"] if form["turnId"] == turn["id"]]
+            return {"threadId": self.thread_id, "turn": turn, "pendingApprovals": pending, "pendingForms": forms}
+        if action == "respond-form":
+            return self.answer_form(request["form"], request["decision"], request.get("content"))
         if action == "approve":
             return self.answer_approval(request["approval"], request["decision"])
         if action == "history":
@@ -597,8 +703,8 @@ class Broker:
         if action in ("send", "close", "compact", "review", "select-permissions") and active:
             raise RuntimeError("A turn is active. Wait, steer, or interrupt it first")
         if action == "select-permissions":
-            if current["pendingApprovals"]:
-                raise RuntimeError("An approval is pending. Check status")
+            if current["pendingApprovals"] or current["pendingForms"]:
+                raise RuntimeError("An approval or form is pending. Check status")
             permissions = self.resolve_preset(self.cwd, request["preset"], request.get("approval_policy"))
             return self.select_permissions(permissions)
         if action in ("send", "review", "compact", "steer"):
@@ -621,6 +727,8 @@ class Broker:
                 **params, "expectedTurnId": request["turn"], "input": text_input(request["prompt"]),
             })
         self.rpc.call("turn/interrupt", {**params, "turnId": request["turn"]})
+        with self.events_lock:
+            self.clear_requests(request["turn"])
         return {"turnId": request["turn"]}
 
 
@@ -705,6 +813,8 @@ def wait_for_turn(state, turn_id, timeout):
         observed = exchange(state, {"action": "turn-status", "turn": turn_id})
         if observed["turn"]["status"] != "inProgress":
             return {**observed, "timedOut": False}
+        if observed.get("pendingForms"):
+            return {**observed, "timedOut": False, "reason": "form-required"}
         if observed.get("pendingApprovals"):
             return {**observed, "timedOut": False, "reason": "approval-required"}
         remaining = deadline - time.monotonic_ns()
@@ -737,6 +847,10 @@ def cli(argv):
     for command in (start, send, steer):
         command.add_argument("prompt", help="text to send, or - to read standard input")
     commands.add_parser("interrupt").add_argument("turn", help="active turn ID from status")
+    form = commands.add_parser("respond-form", help="answer a pending form with the user's decision")
+    form.add_argument("form", help="form ID returned by wait or status")
+    form.add_argument("decision", choices=("accept", "decline", "cancel"))
+    form.add_argument("content", nargs="?", help="JSON object for accept, or - to read it from stdin")
     approve = commands.add_parser("approve", help="answer an exact pending approval")
     approve.add_argument("approval", help="approval ID returned by wait or status")
     approve.add_argument("decision", choices=("allow", "deny"))
@@ -776,6 +890,11 @@ def cli(argv):
     history.add_argument("--limit", type=int, default=10, choices=range(1, 51), metavar="1-50")
     history.add_argument("--cursor", help="opaque nextCursor from the preceding page")
     args = parser.parse_args(argv)
+    if args.action == "respond-form":
+        if (args.decision == "accept") != (args.content is not None):
+            form.error("provide a JSON object for accept only")
+        if args.content is not None:
+            args.content = json.loads(sys.stdin.read() if args.content == "-" else args.content)
     if args.action == "commands":
         print(json.dumps({"commands": [{"name": name, "actions": actions} for name, actions in SLASH_ACTIONS.items()]}))
         return

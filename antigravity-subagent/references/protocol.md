@@ -6,7 +6,7 @@ The lifecycle below was verified against Antigravity CLI (`agy`) 1.5.21. Run `ag
 
 Launch `agy acp --stdio --sandbox` (adding `--add-dir <path>` or `--dangerously-skip-permissions` only when authorized) as a managed subprocess. Keep stdin and stdout open, read stdout continuously as newline-delimited JSON-RPC 2.0, and send stderr to a separate log. For human review, keep a `session/request_permission` request pending while the user decides. Reply on its JSON-RPC ID with the offered `allow_once` or `reject_once` option ID. To cancel a pending request, reply with `{"outcome": {"outcome": "cancelled"}}`.
 
-1. Call `initialize` with `{"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "...", "version": "..."}}`.
+1. Call `initialize` with `{"protocolVersion": 1, "clientCapabilities": {"elicitation": {"form": {}}}, "clientInfo": {"name": "...", "version": "..."}}`.
 2. Call `session/new` with `{"cwd": "/abs/path", "mcpServers": []}`. Save `result.sessionId`, `cwd`, and requested `mode`/`model`/`thought_level`. Apply mode with `session/set_mode` (`{"sessionId", "modeId"}` where `modeId` is `plan`, `default`, `accept-edits`, or `auto`), and apply model or effort with `session/set_config_option` (`configId: "model"` or `"thought_level"`).
 3. To reconnect from a new `agy acp` process without replaying history notifications, call `session/resume` with `{"sessionId", "cwd", "mcpServers": []}` (use `session/load` only if you intentionally want prior `user_message_chunk` / `agent_message_chunk` replay). Reapply `mode`, `model`, and `thought_level` after `session/resume`, because a resumed session reverts to user defaults unless reconfigured.
 4. Start a turn with `session/prompt`: `{"sessionId", "prompt": [{"type": "text", "text": "..."}]}`. Keep draining `session/update` notifications (`tool_call`, `tool_call_update`, `plan`, `agent_thought_chunk`, `agent_message_chunk`, `session_info_update`, `usage_update`) until the response arrives with `result.stopReason` (`"end_turn"` or `"cancelled"`).
@@ -16,6 +16,26 @@ Launch `agy acp --stdio --sandbox` (adding `--add-dir <path>` or `--dangerously-
 Read `modes.availableModes` from the session response when present. Use an advertised `id` for `session/set_mode` while idle. A successful response may be empty. Track `current_mode_update.currentModeId` for the same session, including updates received before the RPC response. A mode change leaves the terminal sandbox and unattended approval flags unchanged.
 
 Register the `session/update` handler before `session/new` or `session/resume` and keep the latest `available_commands_update.availableCommands` for that session ID; the initial update can arrive before the session response. For an advertised command, send a text block beginning with `/name` and its arguments through `session/prompt`, and treat the result as a turn. [ACP slash command documentation](https://agentclientprotocol.com/protocol/v1/slash-commands)
+
+## Projects and working directories
+
+In agy 1.5.30, the terminal tool's default `pwd` followed `session/new.cwd` even when the ACP process started in a different directory. The controller aligns both paths and sets `PWD` accordingly. Individual tools can still specify a different working directory. An additional directory expands the workspace without changing the primary directory.
+
+Use the ordinary CLI when the user requires a named project. In a test with a nonexistent project ID, `agy --project=ID acp` silently used `default-cli-project`. Placing `--project` after `acp` produced a flag error. Do not rely on either spelling for ACP project selection.
+
+For an authorized headless task, set `work` to the intended directory and `project_id` to the existing project ID. Check that the selected project's folders and permissions fit the task. The [CLI fallback](#headless-agy-cli-fallback) cannot answer ACP approval requests or forms. If both project selection and interactive decisions are required, use an interactive client.
+
+```sh
+(cd "$work" && agy --project="$project_id" --sandbox --mode plan --output-format stream-json -p='Report the working directory.')
+```
+
+Resuming with `--conversation` reuses the conversation's project. [Antigravity project documentation](https://antigravity.google/docs/projects/)
+
+## ACP form elicitation
+
+Advertise `clientCapabilities.elicitation.form` as `{}` during initialization. Handle `elicitation/create` separately from `session/request_permission`. With `--approval-policy ask`, the controller presents `mode: form` requests for the active session and turn, including `message`, `requestedSchema` and any `toolCallId`. It declines other modes and out-of-session requests. A tool approval never answers a form.
+
+Reply on the original JSON-RPC ID with `{"action":"accept","content":{...}}` for an explicit answer, or `{"action":"decline"}` or `{"action":"cancel"}`. Discard requests on `$/cancel_request` by `requestId` and clear pending IDs when the turn ends. With agy 1.5.30 and Gemini 4 Neon, a native `ask_question` produced an ACP form. The same client advertised form support to a test MCP server, passed the tool invocation through manual approval and then returned `cancel` to the server without forwarding its form to ACP. [Antigravity ACP documentation](https://antigravity.google/docs/ide/extensions/acp/)
 
 ## Headless `agy` CLI fallback
 

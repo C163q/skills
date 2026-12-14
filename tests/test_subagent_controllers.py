@@ -32,6 +32,52 @@ agy = load_controller("antigravity")
 dsh = load_controller("dsh")
 
 
+def access_form():
+    return {
+        "mode": "form", "message": "Grant window access?",
+        "requestedSchema": {"type": "object", "required": ["access"], "properties": {
+            "access": {"type": "string", "enum": ["deny", "read", "control"], "default": "deny"},
+        }},
+    }
+
+
+class FormResponseTests(unittest.TestCase):
+    def test_typed_fields_and_multiple_choices_preserve_user_values(self):
+        schema = {"type": "object", "properties": {
+            "confirm": {"type": "boolean"}, "count": {"type": "integer"},
+            "choice": {"type": "string", "oneOf": [{"const": "a", "title": "A"}]},
+            "list": {"type": "array", "items": {"anyOf": [{"const": "x", "title": "X"}]}},
+        }}
+        content = {"confirm": False, "count": 0, "choice": "a", "list": ["x"]}
+        for controller in (codex, agy):
+            self.assertEqual(controller.form_response(schema, "accept", content)["content"], content)
+            for invalid in ({"count": True}, {"choice": "A"}, {"list": ["X"]}, {"confirm": 0}):
+                with self.assertRaises(ValueError):
+                    controller.form_response(schema, "accept", invalid)
+
+    def test_only_explicit_valid_objects_can_be_accepted(self):
+        for controller in (codex, agy):
+            schema = access_form()["requestedSchema"]
+            for invalid in (None, [], {}, {"access": True}, {"access": "other"}, {"access": "read", "extra": 1}):
+                with self.subTest(controller=controller, invalid=invalid), self.assertRaises(ValueError):
+                    controller.form_response(schema, "accept", invalid)
+            for decision in ("cancel", "decline"):
+                self.assertEqual(controller.form_response(schema, decision, None), {"action": decision})
+                with self.assertRaises(ValueError):
+                    controller.form_response(schema, decision, {"access": "read"})
+
+    def test_cli_accepts_json_from_stdin_and_wait_surfaces_forms(self):
+        state = temporary_state(self)
+        for controller in (codex, agy):
+            pending = {"turn": {"status": "inProgress"}, "pendingForms": [{"id": "form"}]}
+            with patch.object(controller, "exchange", return_value=pending) as exchange:
+                self.assertEqual(controller.wait_for_turn(state, "1", 45)["reason"], "form-required")
+                with patch.object(sys, "stdin", io.StringIO('{"access":"read"}')), redirect_stdout(io.StringIO()):
+                    controller.cli([str(state), "respond-form", "form", "accept", "-"])
+                self.assertEqual(exchange.call_args.args[1], {"action": "respond-form", "form": "form",
+                                                             "decision": "accept", "content": {"access": "read"}})
+
+
 class CodexControllerTests(unittest.TestCase):
     def setUp(self):
         self.broker = codex.Broker(temporary_state(self))
@@ -40,6 +86,58 @@ class CodexControllerTests(unittest.TestCase):
 
     def notify(self, method, **params):
         self.broker.notify(method, {"threadId": "thread", **params})
+
+    def elicit(self, wire_id, **changes):
+        params = {"threadId": "thread", "turnId": "turn", "serverName": "window", **access_form(), **changes}
+        return self.broker.on_request({"method": "mcpServer/elicitation/request", "id": wire_id, "params": params})
+
+    def test_mcp_tool_approval_and_access_form_require_two_distinct_answers(self):
+        self.broker.permissions = {"approvalPolicy": "on-request"}
+        self.notify("turn/started", turn={"id": "turn", "status": "inProgress"})
+        meta = {"codex_approval_kind": "mcp_tool_call", "tool_name": "request_window_access",
+                "tool_params": {"window_id": "window"}, "persist": "session"}
+        self.assertTrue(self.elicit(9, _meta=meta, requestedSchema={"type": "object", "properties": {}}))
+        approval = self.broker.status()["pendingApprovals"][0]
+        self.assertEqual(approval["arguments"], {"window_id": "window"})
+        self.broker.handle({"action": "approve", "approval": approval["id"], "decision": "allow"})
+        self.broker.rpc.write.assert_called_once_with({"id": 9, "result": {"action": "accept", "content": {}}})
+
+        self.assertTrue(self.elicit("form-rpc", turnId=None))
+        state = self.broker.handle({"action": "turn-status", "turn": "turn"})
+        self.assertEqual(state["pendingApprovals"], [])
+        form = state["pendingForms"][0]
+        self.assertEqual(form["requestedSchema"], access_form()["requestedSchema"])
+        with self.assertRaisesRegex(RuntimeError, "no longer pending"):
+            self.broker.handle({"action": "approve", "approval": form["id"], "decision": "allow"})
+        reply = {"action": "respond-form", "form": form["id"], "decision": "accept", "content": {"access": "read"}}
+        with self.assertRaises(ValueError):
+            self.broker.handle({**reply, "content": {}})
+        self.assertEqual(self.broker.rpc.write.call_count, 1)
+        self.broker.handle(reply)
+        self.broker.rpc.write.assert_called_with({"id": "form-rpc", "result": {"action": "accept",
+                                                                              "content": {"access": "read"}}})
+        with self.assertRaisesRegex(RuntimeError, "no longer pending"):
+            self.broker.handle(reply)
+
+    def test_forms_decline_without_review_or_on_wrong_turn_and_expire_on_resolution(self):
+        self.notify("turn/started", turn={"id": "turn", "status": "inProgress"})
+        self.elicit(1)
+        self.broker.permissions = {"approvalPolicy": "on-request"}
+        self.assertFalse(self.elicit(2, threadId="other"))
+        self.elicit(3, turnId="other")
+        self.elicit(4, mode="url")
+        self.elicit(7, _meta={"codex_approval_kind": "browser_auth"})
+        self.assertEqual(self.broker.rpc.write.call_args_list,
+                         [call({"id": i, "result": {"action": "decline"}}) for i in (1, 3, 4, 7)])
+        self.elicit(5)
+        self.elicit(6)
+        first, second = self.broker.status()["pendingForms"]
+        self.notify("serverRequest/resolved", requestId=5)
+        self.assertEqual(self.broker.status()["pendingForms"], [second])
+        self.notify("turn/completed", turn={"id": "turn", "status": "completed"})
+        for form in (first, second):
+            with self.assertRaisesRegex(RuntimeError, "no longer pending"):
+                self.broker.answer_form(form["id"], "decline", None)
 
     def test_permission_catalog_filters_requirements_and_reads_all_pages(self):
         self.broker.cwd = "/project"
@@ -216,6 +314,58 @@ class AntigravityControllerTests(unittest.TestCase):
         self.broker = agy.Broker(state)
         self.broker.settings = {"appDataDir": str(state)}
         self.broker.rpc = Mock()
+
+    def test_workspace_is_explicit_and_restored_even_when_launched_elsewhere(self):
+        workspace = temporary_state(self)
+        extra = temporary_state(self)
+        receipt = self.start("--cwd", str(workspace), "--add-dir", str(extra))
+        self.assertEqual((receipt["cwd"], receipt["addDirs"]), (str(workspace), [str(extra)]))
+        self.broker.rpc.call.assert_any_call("session/new", {"cwd": str(workspace), "mcpServers": []},
+                                             timeout=agy.SESSION_TIMEOUT)
+        self.broker.on_prompt_response(17, {"result": {"stopReason": "end_turn"}})
+        with patch.object(agy, "AcpProcess") as process:
+            process.return_value.call.return_value = {}
+            resumed = agy.Broker(self.broker.state)
+            resumed.initialize_if_saved()
+            self.assertEqual(process.call_args.kwargs["cwd"], str(workspace))
+            self.assertEqual(process.call_args.kwargs["extra_args"], [
+                "--sandbox", "--add-dir", str(extra), "--app-data-dir", str(self.broker.state),
+            ])
+            process.return_value.call.assert_any_call("session/resume", {
+                "sessionId": "session", "cwd": str(workspace), "mcpServers": [],
+            }, timeout=agy.SESSION_TIMEOUT)
+            self.assertEqual(resumed.status()["cwd"], str(workspace))
+
+    def test_workspace_must_be_a_directory(self):
+        file = self.broker.state / "file"
+        file.touch()
+        for flag in ("--cwd", "--add-dir"):
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                self.start(flag, str(file))
+        self.broker.rpc.call.assert_not_called()
+
+    def test_acp_forms_require_manual_answers_and_are_cancelled_by_request_id(self):
+        self.start("--approval-policy", "ask")
+        params = {"sessionId": "session", "toolCallId": "tool", **access_form()}
+        self.assertEqual(self.broker.on_form(1, {**params, "sessionId": "other"}), {"action": "decline"})
+        self.assertIsNone(self.broker.on_form(2, params))
+        first = self.broker.handle({"action": "turn-status", "turn": "1"})["pendingForms"][0]
+        self.broker.notify("$/cancel_request", {"requestId": 2})
+        with self.assertRaisesRegex(RuntimeError, "no longer pending"):
+            self.broker.answer_form(first["id"], "accept", {"access": "control"})
+        self.broker.on_form(3, params)
+        form = self.broker.status()["pendingForms"][0]
+        self.broker.handle({"action": "respond-form", "form": form["id"], "decision": "decline"})
+        self.broker.rpc.write.assert_called_once_with({"jsonrpc": "2.0", "id": 3, "result": {"action": "decline"}})
+        self.broker.on_form(4, params)
+        self.broker.handle({"action": "interrupt", "turn": "1"})
+        self.broker.rpc.write.assert_called_with({"jsonrpc": "2.0", "id": 4, "result": {"action": "cancel"}})
+        self.assertEqual(self.broker.status()["pendingForms"], [])
+
+    def test_skip_permissions_does_not_authorize_form_answers(self):
+        self.start("--dangerously-skip-permissions")
+        self.assertEqual(self.broker.on_form(5, {"sessionId": "session", **access_form()}), {"action": "decline"})
+        self.assertEqual(self.broker.status()["pendingForms"], [])
 
     def start(self, *flags):
         state = str(self.broker.state)

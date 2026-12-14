@@ -15,6 +15,15 @@ For human review, pass `approvalPolicy: "on-request"` and `approvalsReviewer: "u
 
 For a short progress check, use `thread/read` with `includeTurns: false` for runtime status and the current connection's latest events for activity. For saved history, call `thread/turns/list` with `threadId`, `limit`, `sortDirection: "desc"`, and `itemsView: "notLoaded"`. Then call `thread/items/list` with `threadId`, the selected `turnId`, and a small `limit`. In the tested version, each result row contains `turnId` and `item`. Read `item.type`, `item.text` for an `agentMessage`, or text entries in `item.content` for a `userMessage`. Reuse `nextCursor` as the next request's `cursor`. An older server can provide `thread/read` with `includeTurns: true` or `thread/turns/list` with `itemsView: "full"` if supported. Project or redact the returned data locally before bringing it into the parent context.
 
+## MCP form elicitation
+
+The App Server translates MCP input requests into `mcpServer/elicitation/request`. In Codex 0.177.4 two cases share `mode: form`.
+
+- A one-time tool approval has `_meta.codex_approval_kind` equal to `mcp_tool_call` and empty schema properties. Display `serverName`, `_meta.tool_name`, and `_meta.tool_params`. For a single approval return `{"action":"accept","content":{}}`. Never echo request metadata or set persistence.
+- For a standard form, present `message` and `requestedSchema`. Return `{"action":"accept","content":{...}}` with the user's JSON field values. For refusal or dismissal return `{"action":"decline"}` or `{"action":"cancel"}`. The controller checks required and unknown keys, primitive types and enumerated choices. The server enforces remaining constraints.
+
+Reply on the original App Server JSON-RPC ID. The controller associates a null `turnId` with the active turn on the matching thread. It declines forms outside that turn, without `on-request`, or in unsupported modes such as URL or device verification. Discard pending IDs on `serverRequest/resolved`, interruption or completion. The harness owns any MCP continuation tokens. Never put a form answer into a model prompt.
+
 ## Permission profiles
 
 With Codex CLI 0.177.4, call `permissionProfile/list` with the absolute `cwd` and follow `nextCursor`. Keep profiles with `allowed: true` and consult `configRequirements/read` for allowed sandbox modes, approval policies and reviewers. The controller maps `read-only`, `workspace-write` and `danger-full-access` to `:read-only`, `:workspace` and `:danger-full-access`. Its `auto` preset uses `:workspace` with `on-request` and `auto_review`. Strip the controller's `profile:` prefix for other profile IDs.
