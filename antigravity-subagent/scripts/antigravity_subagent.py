@@ -306,6 +306,8 @@ class Broker:
         self.turns_path = state / "turns.json"
         self.session_id = None
         self.settings = {}
+        self.mode_options = []
+        self.current_mode = None
         self.title = None
         self.usage_window = None
         self.command_catalogs = {}
@@ -354,10 +356,32 @@ class Broker:
             args.extend(["--gemini-dir", settings["geminiDirArg"]])
         return args
 
-    def _apply_session_config(self, session_result, settings):
-        mode = settings.get("mode")
-        if mode:
+    def _set_mode(self, mode):
+        if mode not in {option["value"] for option in self.mode_options}:
+            raise RuntimeError(f"Antigravity does not offer mode {mode!r} for this session")
+        # ACP may report a mode change before returning its empty success response.
+        with self.events_lock:
+            self.current_mode = None
+        try:
             self.rpc.call("session/set_mode", {"sessionId": self.session_id, "modeId": mode})
+            with self.events_lock:
+                if self.current_mode not in (None, mode):
+                    raise RuntimeError(f"Antigravity reported a different mode: {self.current_mode}")
+                self.current_mode = mode
+        except (RuntimeError, OSError):
+            # A lost reply leaves the actual mode unknown. Reapply saved settings on attach.
+            self.closed = True
+            raise
+
+    def _apply_session_config(self, session_result, settings):
+        modes = (session_result.get("modes") or {}).get("availableModes")
+        if modes is None:
+            modes = [{"id": mode, "name": mode} for mode in MODES]
+        self.mode_options = [
+            {"value": mode["id"], "name": mode.get("name", mode["id"]), "description": mode.get("description")}
+            for mode in modes if mode["id"] in MODES
+        ]
+        self._set_mode(settings["mode"])
 
         model = settings.get("model")
         effort = settings.get("effort")
@@ -502,6 +526,9 @@ class Broker:
                 return
             if session_id != self.session_id:
                 return
+            if kind == "current_mode_update":
+                self.current_mode = update["currentModeId"]
+                return
             if kind == "session_info_update":
                 if title := update.get("title"):
                     self.title = title
@@ -596,10 +623,24 @@ class Broker:
                     return entry.get("outcome", {"id": entry["id"], "status": "unknown"})
         raise RuntimeError("Turn ID was not found in this session")
 
+    def _permissions(self):
+        return {
+            "permissionPreset": self.current_mode,
+            "requestedPreset": self.settings.get("mode"),
+            "approvalPolicy": self.settings.get("approvalPolicy", "deny"),
+            "sandbox": self.settings.get("sandbox", True),
+            "skipPermissions": self.settings.get("skipPermissions", False),
+        }
+
+    def _check_mode(self):
+        if self.current_mode != self.settings.get("mode"):
+            raise RuntimeError("Antigravity mode changed. Check permissions and run select-permissions while idle")
+
     def status(self):
         with self.events_lock:
             result = {
                 "sessionId": self.session_id,
+                **self._permissions(),
                 "turn": dict(self.turn) if self.turn else None,
                 "progress": list(self.progress.values()),
                 "pendingApprovals": [approval for _, approval in self.pending_approvals.values()],
@@ -613,6 +654,7 @@ class Broker:
     def _begin_turn(self, prompt):
         existing_records = read_transcript_records(self.settings["appDataDir"], self.session_id)
         with self.events_lock:
+            self._check_mode()
             self.turn_seq += 1
             turn_id = self.turn_seq
             self.progress.clear()
@@ -621,15 +663,14 @@ class Broker:
             self.superseded_prompt_ids.clear()
             self.turn = {"id": turn_id, "status": "inProgress", "steers": 0}
             self.recorded_turns.append({"id": turn_id, "startIndex": len(existing_records)})
-        self._save_recorded_turns()
-        self._save_session(in_progress=True, last_status="inProgress")
-        with self.events_lock:
+            self._save_recorded_turns()
+            self._save_session(in_progress=True, last_status="inProgress")
             rid = self.rpc.send_prompt_async({
                 "sessionId": self.session_id,
                 "prompt": [{"type": "text", "text": prompt}],
             })
             self.active_prompt_id = rid
-            return {"sessionId": self.session_id, "turn": dict(self.turn)}
+            return {"sessionId": self.session_id, "turn": dict(self.turn), **self._permissions()}
 
     def history(self, request):
         records = read_transcript_records(self.settings["appDataDir"], self.session_id)
@@ -746,6 +787,8 @@ class Broker:
         current = self.status()
         if action in ("status", "attach"):
             return current
+        if action == "permissions":
+            return {"sessionId": self.session_id, "options": self.mode_options, **self._permissions()}
         if action in ("commands", "command"):
             with self.events_lock:
                 catalog = self.command_catalogs.get(self.session_id)
@@ -776,8 +819,21 @@ class Broker:
             return self.history(request)
 
         active = bool(current["turn"] and current["turn"]["status"] == "inProgress")
-        if action in ("send", "close", "command") and active:
+        if action in ("send", "close", "command", "select-permissions") and active:
             raise RuntimeError("A turn is active. Wait, steer, or interrupt it first")
+        if action == "select-permissions":
+            if self.settings.get("skipPermissions"):
+                raise RuntimeError("Unattended approval is a process flag. Start a fresh session without it")
+            self._set_mode(request["preset"])
+            self.settings["mode"] = request["preset"]
+            if request.get("approval_policy"):
+                self.settings["approvalPolicy"] = request["approval_policy"]
+            try:
+                self._save_session(in_progress=False, last_status=self.turn["status"] if self.turn else None)
+            except OSError:
+                self.closed = True
+                raise
+            return {"sessionId": self.session_id, **self._permissions()}
         if action == "send":
             return self._begin_turn(request["prompt"])
         if action == "command":
@@ -793,6 +849,7 @@ class Broker:
 
         if action == "steer":
             with self.events_lock:
+                self._check_mode()
                 if not self.turn or self.turn["status"] != "inProgress" or str(request["turn"]) != str(self.turn["id"]):
                     raise RuntimeError("That turn is no longer active. Check status")
                 if self.active_prompt_id is not None:
@@ -919,7 +976,9 @@ def cli(argv):
     start = commands.add_parser("start")
     start.add_argument("--cwd", type=Path, default=Path.cwd())
     start.add_argument("--add-dir", type=Path, action="append", default=[])
-    start.add_argument("--mode", choices=MODES, default="plan")
+    modes = start.add_mutually_exclusive_group()
+    modes.add_argument("--mode", choices=MODES, default="plan", help="ACP mode (default: plan)")
+    modes.add_argument("--permission-preset", dest="mode", choices=MODES, help="alias for --mode")
     start.add_argument("--model", help="model ID from `agy models` (base or model-effort form)")
     start.add_argument("--effort", choices=EFFORTS, help="reasoning effort level")
     start.add_argument("--no-sandbox", action="store_true", help="disable terminal sandbox restrictions")
@@ -942,6 +1001,10 @@ def cli(argv):
     approve.add_argument("decision", choices=("allow", "deny"))
     for action in ("status", "attach", "close"):
         commands.add_parser(action)
+    commands.add_parser("permissions", help="show current permissions and available ACP modes")
+    permissions = commands.add_parser("select-permissions", help="change the ACP mode while idle")
+    permissions.add_argument("preset", choices=MODES)
+    permissions.add_argument("--approval-policy", choices=("deny", "ask"), help="defaults to the current policy")
     commands.add_parser("context", help="show the latest Antigravity ACP context usage sample")
     commands.add_parser("commands", help="list the commands advertised by the ACP session")
     command = commands.add_parser("command", help="run an advertised ACP slash command in the idle session")

@@ -20,12 +20,27 @@ Resolve `ctl` from this skill's directory. Create a short, writable, persistent 
 ctl=/absolute/path/to/codex-subagent/scripts/codex_subagent.py
 state_parent=${TMPDIR:-/tmp}
 state=$(mktemp -d "$state_parent/codex-agent.XXXXXX") || exit 1
-python3 "$ctl" "$state" start --cwd "$PWD" 'Review the parser changes and report findings with file paths.'
+python3 "$ctl" "$state" permissions --cwd "$PWD"
+python3 "$ctl" "$state" start --cwd "$PWD" --permission-preset read-only 'Review the parser changes and report findings with file paths.'
 ```
 
 - After `start`, run `status` in a separate tool call to confirm the controller survived before starting independent work.
 - Pass `-` as the prompt to read multiline input from stdin. Pass `--model ID` or `--effort VALUE` on `start` when requested; the controller checks explicit selections before submitting, and the receipt reports `configuration` and `permissions`.
-- Defaults are `--sandbox read-only` and `--approval-policy never`. Use `--sandbox workspace-write` for authorized edits. On explicit direction, pass `--approval-policy on-request` for human approval, `--approve-for-me` for Codex automatic review with `workspace-write`, or `--sandbox danger-full-access` to disable the child sandbox.
+
+## Choose permissions
+
+Before starting, use `permissions --cwd "$PWD"` to discover allowed options for the workspace. Pass an option's `value` to `start --permission-preset NAME` or `select-permissions NAME` on an idle thread. Use `permissions` without `--cwd` once the thread exists. Check `permissionPreset` and the detailed `permissions` in the receipt or `status`.
+
+| Task | Preset | Approval behavior |
+| --- | --- | --- |
+| Review or planning | `read-only` | Restricts writes |
+| Authorized workspace edits | `workspace-write` | Allows writes in the workspace and permitted temporary directories |
+| Automatic review on explicit request | `auto` | Uses workspace-write with Codex automatic review |
+| Unrestricted execution on explicit request | `danger-full-access` | Disables the child sandbox |
+
+Other named profiles appear as `profile:ID`. Confirm their scope before use. Each selection defaults to `--approval-policy never` except `auto`, which requires `on-request`. For human review, specify `--approval-policy on-request` with a non-auto preset that lists it in `approvalPolicies`. If a requested option is absent, report the limitation.
+
+The original `start --sandbox MODE` and `start --approve-for-me` flags remain available separately from `--permission-preset`. Omitting all three keeps the original read-only sandbox. If Codex reports changed permissions, confirm the intended settings with `select-permissions` before submitting more work. If an update fails and the controller exits, `attach` restores the last confirmed selection.
 
 ## Monitor, approve, and complete
 
@@ -34,6 +49,8 @@ python3 "$ctl" "$state" start --cwd "$PWD" 'Review the parser changes and report
 | Action | Arguments after `python3 "$ctl" "$state"` |
 | --- | --- |
 | Check current status and recent progress | `status` |
+| Inspect current permissions and available presets | `permissions` |
+| Allow workspace edits with human approval for wider access while idle | `select-permissions workspace-write --approval-policy on-request` |
 | Wait for the turn returned by `start` or `send` | `wait --turn "$turn" --timeout 45` |
 | Answer a pending approval with the user's decision | `approve "$approval_id" allow` or `approve "$approval_id" deny` |
 | List recent turns | `history --limit 5` |

@@ -12,7 +12,7 @@ Delegate the requested task to the `agy` CLI.
 
 Prerequisites: confirm `agy --version` and `agy models`. The controller runs `agy acp --stdio` and requires Python 3.8+, a local Unix socket, and a host that keeps the background process alive between calls. Use the [direct ACP protocol](references/protocol.md#direct-acp-over-a-persistent-stdio-transport) or [headless CLI fallback](references/protocol.md#headless-agy-cli-fallback) if the host already provides a persistent transport or cannot run the controller.
 
-`--mode plan` gives read-only guidance and terminal sandboxing restricts shell access, not reads or provider traffic: model-visible inputs go to Antigravity's configured provider. Keep unrelated data outside the delegated workspace and enforce read or network limits with host controls.
+Plan mode guides the agent toward review. It does not enforce read-only access. The terminal sandbox restricts shell commands. Antigravity sends model-visible inputs to its configured provider. Keep unrelated data outside the delegated workspace and enforce read or network limits with host controls.
 
 Resolve `ctl` from this skill's directory. Create a short, writable, persistent private `0700` state directory (the Unix socket path must stay under 100 bytes; keeping `state` outside `$PWD` keeps controller files out of the child workspace).
 
@@ -20,12 +20,25 @@ Resolve `ctl` from this skill's directory. Create a short, writable, persistent 
 ctl=/absolute/path/to/antigravity-subagent/scripts/antigravity_subagent.py
 state_parent=${TMPDIR:-/tmp}
 state=$(mktemp -d "$state_parent/agy-agent.XXXXXX") || exit 1
-python3 "$ctl" "$state" start --cwd "$PWD" 'Review the parser changes and report findings with file paths.'
+python3 "$ctl" "$state" start --cwd "$PWD" --permission-preset plan 'Review the parser changes and report findings with file paths.'
 ```
 
-- Defaults are `--mode plan` (read-only guidance), terminal sandboxing enabled, and permission requests denied by the controller.
-- For authorized edits, pass `--mode accept-edits` or `--mode auto`. Pass `--approval-policy ask` to surface permission requests to the user (including requests left for human review in `auto` mode). Pass `--dangerously-skip-permissions` (unattended approval) or `--no-sandbox` only with explicit authorization.
 - Optional `start` flags: `--model <id>` (from `agy models`), `--effort <low|medium|high|xhigh>`, and repeatable `--add-dir <path>`. Pass `-` as the prompt to read multiline input from stdin.
+
+## Choose permissions
+
+Use `start --permission-preset MODE` or its alias `--mode MODE`. Choose the least access that covers the authorized task. The terminal sandbox stays enabled by default.
+
+| Task | ACP mode | Approval behavior |
+| --- | --- | --- |
+| Review or planning | `plan` (default) | Gives planning guidance |
+| Supervised changes | `default` | Requests approval according to the user's agy settings |
+| Authorized workspace edits | `accept-edits` | Automatically accepts workspace file edits |
+| Automatic review when requested | `auto` | Accepts edits and safe commands and can still request human review |
+
+The controller denies remaining requests by default. Add `--approval-policy ask` for human review, including supervised changes. Use `--dangerously-skip-permissions` (unattended approval) or `--no-sandbox` only with explicit authorization. These process flags require a fresh session to change.
+
+Check `permissionPreset`, `approvalPolicy`, `sandbox`, and `skipPermissions` in the receipt or `status`. If the reported mode differs from `requestedPreset`, further prompts are blocked. Confirm the intended mode while idle with `select-permissions`. It preserves the approval policy unless specified and is unavailable with unattended approval. After a failed mode RPC, use `attach` to restore the last saved settings.
 
 ## Monitor, approve, and complete
 
@@ -34,6 +47,8 @@ python3 "$ctl" "$state" start --cwd "$PWD" 'Review the parser changes and report
 | Action | Arguments after `python3 "$ctl" "$state"` |
 | --- | --- |
 | Check current status and recent progress | `status` |
+| Inspect the current permissions and available modes | `permissions` |
+| Switch modes and request human review while idle | `select-permissions accept-edits --approval-policy ask` |
 | Wait for the turn returned by `start`, `send`, or `command` | `wait --turn "$turn" --timeout 45` |
 | Answer a pending approval with the user's decision | `approve "$approval_id" allow` or `approve "$approval_id" deny` |
 | List turns (newest first) | `history --limit 5` |

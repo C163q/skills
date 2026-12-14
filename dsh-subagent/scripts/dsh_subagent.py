@@ -272,6 +272,16 @@ def select_model(path, client, saved, args):
     return {"sessionId": saved["sessionId"], "selected": selection}
 
 
+def permission_catalog(client):
+    return client.call("permissionPresets/catalog", {})
+
+
+def check_preset(client, preset):
+    options = permission_catalog(client)["options"]
+    if not any(option["value"] == preset for option in options):
+        raise RuntimeError(f"Permission preset {preset!r} is unavailable. Run permissions to list choices")
+
+
 def select_permissions(path, client, saved, preset):
     saved.update(requestedPreset=preset, selectedPreset=None)
     save(path, saved)
@@ -280,7 +290,7 @@ def select_permissions(path, client, saved, preset):
         raise RuntimeError("dsh returned a different permission preset. Run select-permissions to recover")
     saved["selectedPreset"] = preset
     save(path, saved)
-    return {"sessionId": saved["sessionId"], "selectedPreset": preset}
+    return {"sessionId": saved["sessionId"], "selectedPreset": preset, "permissionPreset": preset}
 
 
 def projections(client, session):
@@ -321,15 +331,19 @@ def run_command(client, session, line, timeout):
 
 def handle(args, directory):
     path = directory / "session.json"
+    if args.action == "permissions" and not path.exists():
+        return permission_catalog(Client.connect(directory / "web.log"))
     if args.action == "start":
         if path.exists():
             raise RuntimeError("This directory already tracks a Session. Use status or send")
         cwd = args.cwd.resolve(strict=True)
         client = Client.connect(directory / "web.log")
+        preset = args.permission_preset
+        if preset is not None:
+            check_preset(client, preset)
         created = client.rpc("create", {"cwd": str(cwd)})
         session = created["sessionId"]
         saved = {"port": client.port, "cookie": client.cookie, "sessionId": session}
-        preset = getattr(args, "permission_preset", None)
         if preset:
             saved.update(requestedPreset=preset, selectedPreset=None)
         if args.model:
@@ -339,9 +353,14 @@ def handle(args, directory):
             select_model(path, client, saved, args)
         if preset:
             select_permissions(path, client, saved, preset)
+        effective = current_preset(client, session)
+        if preset and effective != preset:
+            raise RuntimeError("The permission preset changed before submission. Check status and select-permissions")
         rid = args.request_id or str(uuid4())
         receipt = client.prompt(session, "queue", args.prompt, rid)
-        return {**receipt, "selectedPreset": preset} if preset else receipt
+        if preset:
+            receipt["selectedPreset"] = preset
+        return {**receipt, "permissionPreset": effective}
 
     saved = json.loads(path.read_text(encoding="utf-8"))
     session = saved["sessionId"]
@@ -352,12 +371,16 @@ def handle(args, directory):
         return {"sessionId": session, "active": current["active"], "running": current["running"]}
 
     client = Client(saved["port"], saved["cookie"])
-    if args.action == "status":
-        current = status(client, session)
+    if args.action in ("status", "permissions"):
+        if args.action == "status":
+            current = status(client, session)
+            current.update({key: saved[key] for key in ("requestedModel", "selectedModel") if key in saved})
+        else:
+            current = {"sessionId": session, **permission_catalog(client)}
+        current["permissionPreset"] = current_preset(client, session)
         if saved.get("requestedPreset"):
-            current.update(requestedPreset=saved["requestedPreset"],
-                           permissionPreset=current_preset(client, session))
-        return {**current, **{key: saved[key] for key in ("requestedModel", "selectedModel") if key in saved}}
+            current.update(requestedPreset=saved["requestedPreset"], selectedPreset=saved.get("selectedPreset"))
+        return current
     if args.action == "history":
         return history(client, session, args)
     if args.action == "context":
@@ -388,6 +411,7 @@ def handle(args, directory):
         if args.action == "select-model":
             return select_model(path, client, saved, args)
         if args.action == "select-permissions":
+            check_preset(client, args.preset)
             return select_permissions(path, client, saved, args.preset)
         if compacting:
             return run_command(client, session, args.line, args.timeout)
@@ -411,10 +435,11 @@ def main():
     start.add_argument("--cwd", type=Path, required=True)
     start.add_argument("--provider")
     start.add_argument("--model")
-    start.add_argument("--permission-preset", help="explicit dsh Session permission preset")
+    start.add_argument("--permission-preset", help="Session preset from permissions (default: inherit Web profile)")
     model = actions.add_parser("select-model")
     model.add_argument("--provider", required=True)
     model.add_argument("--model", required=True)
+    actions.add_parser("permissions", help="list live Web presets and show the current Session selection if started")
     permissions = actions.add_parser("select-permissions", help="select a permission preset while idle")
     permissions.add_argument("preset")
     wait = actions.add_parser("wait", help="wait for a specific accepted prompt")
@@ -474,7 +499,7 @@ def main():
         saved = json.loads((directory / "session.json").read_text(encoding="utf-8"))
         client = Client(saved["port"], saved["cookie"])
         result = wait_for_request(client, saved["sessionId"], args.request_id, args.timeout, args.full)
-    elif args.action in ("status", "history", "context", "skills", "commands") or (
+    elif args.action in ("status", "permissions", "history", "context", "skills", "commands") or (
         args.action == "command" and args.command_name != "compact"
     ):
         # The host admits these commands. Keep the lock free for concurrent controls.

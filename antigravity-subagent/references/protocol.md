@@ -13,6 +13,8 @@ Launch `agy acp --stdio --sandbox` (adding `--add-dir <path>` or `--dangerously-
 5. **Mid-turn steering**: sending another `session/prompt` on the same `sessionId` while a turn is active injects the new user message immediately without cancelling in-flight tools. The ACP server resolves the earlier `session/prompt` request immediately with `stopReason: "end_turn"` and hands turn completion ownership to the new request ID. Track the latest in-flight prompt request ID and ignore superseded handoff responses.
 6. **Cancellation**: send the JSON-RPC notification `{"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": "..."}}` (no `id`). The active `session/prompt` (including after prior steers) resolves promptly with `stopReason: "cancelled"`, leaving the session warm for follow-ups. Call `session/close` before exiting when idle.
 
+Read `modes.availableModes` from the session response when present. Use an advertised `id` for `session/set_mode` while idle. A successful response may be empty. Track `current_mode_update.currentModeId` for the same session, including updates received before the RPC response. A mode change leaves the terminal sandbox and unattended approval flags unchanged.
+
 Register the `session/update` handler before `session/new` or `session/resume` and keep the latest `available_commands_update.availableCommands` for that session ID; the initial update can arrive before the session response. For an advertised command, send a text block beginning with `/name` and its arguments through `session/prompt`, and treat the result as a turn. [ACP slash command documentation](https://agentclientprotocol.com/protocol/v1/slash-commands)
 
 ## Headless `agy` CLI fallback

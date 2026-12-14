@@ -31,13 +31,25 @@ until grep -q '^dsh web: http://127\.0\.0\.1:' "$state/web.log"; do
   sleep 1
   attempt=$((attempt + 1))
 done
-python3 "$ctl" "$state" start --cwd "$work" 'Review the parser and report findings with file paths.'
+python3 "$ctl" "$state" start --cwd "$work" --permission-preset read-only 'Review the parser and report findings with file paths.'
 ```
 
 - If the host reaps shell background jobs, launch `dsh web` in its managed background job facility and keep that handle.
 - On startup failure, inspect `$state/web.log` without printing the `dsh web:` URL (it contains the owner token). `EPERM` on the server or client usually means the host sandbox blocks loopback.
 - Pass `-` as the prompt to read multiline input from stdin. Omit model flags for the profile default, or pass `--provider PROVIDER --model MODEL` together before the prompt. Check the configured endpoint when the user specifies who must receive the request.
-- For authorized edits, start a fresh server and Session with `DSH_PERMISSION_MODE=workspace-write` (or pass `--permission-preset NAME` on `start`). For supervised edits, connect the owner Web UI to the same server before submitting. Pass `danger-full-access` only with explicit authorization; the experimental `auto` preset requires the Web profile's Auto review integration and uses full child access with review.
+
+## Choose permissions
+
+Once the Web server is ready, run `python3 "$ctl" "$state" permissions` to see its live `options` and `defaultPreset`, even before `start`. Pass an option's `value` to `start --permission-preset NAME` or `select-permissions NAME` on an idle live Session. Omission at startup inherits the Web profile. An explicit selection is checked before the first prompt and subsequent submissions. Check `permissionPreset` in the receipt or `status`.
+
+| Task | Standard Web preset | Approval behavior |
+| --- | --- | --- |
+| Review or planning | `read-only` | Restricts writes and can request approval |
+| Authorized workspace edits | `workspace-write` | Allows workspace writes and can request wider access |
+| Automatic review with explicit full-access authorization | `auto` | Uses full child access with experimental review, only when offered |
+| Unrestricted execution with explicit authorization | `danger-full-access` | Uses full child access without approval prompts |
+
+For supervised work, connect the owner Web UI to the same server before submitting. If the requested preset is absent, report the limitation and avoid substituting a broader preset. The derived value `custom` can appear as the current selection only.
 
 ## Monitor, approve, and complete
 
@@ -46,6 +58,7 @@ python3 "$ctl" "$state" start --cwd "$work" 'Review the parser and report findin
 | Action | Arguments after `python3 "$ctl" "$state"` |
 | --- | --- |
 | Check state and recent progress | `status` |
+| Inspect available presets and the current selection | `permissions` |
 | Wait for a prompt and read its completed answer | `wait --request-id "$request_id" --timeout 45 --full` |
 | Browse messages | `history --limit 5` |
 | Inspect model route or tool calls | `history --kind route --kind tool --full` |

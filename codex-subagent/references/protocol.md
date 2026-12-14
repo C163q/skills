@@ -15,6 +15,14 @@ For human review, pass `approvalPolicy: "on-request"` and `approvalsReviewer: "u
 
 For a short progress check, use `thread/read` with `includeTurns: false` for runtime status and the current connection's latest events for activity. For saved history, call `thread/turns/list` with `threadId`, `limit`, `sortDirection: "desc"`, and `itemsView: "notLoaded"`. Then call `thread/items/list` with `threadId`, the selected `turnId`, and a small `limit`. In the tested version, each result row contains `turnId` and `item`. Read `item.type`, `item.text` for an `agentMessage`, or text entries in `item.content` for a `userMessage`. Reuse `nextCursor` as the next request's `cursor`. An older server can provide `thread/read` with `includeTurns: true` or `thread/turns/list` with `itemsView: "full"` if supported. Project or redact the returned data locally before bringing it into the parent context.
 
+## Permission profiles
+
+With Codex CLI 0.177.4, call `permissionProfile/list` with the absolute `cwd` and follow `nextCursor`. Keep profiles with `allowed: true` and consult `configRequirements/read` for allowed sandbox modes, approval policies and reviewers. The controller maps `read-only`, `workspace-write` and `danger-full-access` to `:read-only`, `:workspace` and `:danger-full-access`. Its `auto` preset uses `:workspace` with `on-request` and `auto_review`. Strip the controller's `profile:` prefix for other profile IDs.
+
+On `thread/start` and `thread/resume`, send the native profile ID in `permissions` and omit `sandbox`. Check `activePermissionProfile.id`, `approvalPolicy`, `approvalsReviewer`, and the built-in profile's `sandbox.type` before submitting work.
+
+For a change while idle, listen for `thread/settings/updated` before calling `thread/settings/update` with `threadId`, `permissions`, `approvalPolicy` and `approvalsReviewer`. The response is empty. Validate the matching thread's `threadSettings` notification, which uses `sandboxPolicy.type`. Selecting the current settings again may produce no notification. Save only confirmed settings for reconnect.
+
 ## Programmatic command discovery
 
 Inspect the installed version's App Server methods before adding a direct call:

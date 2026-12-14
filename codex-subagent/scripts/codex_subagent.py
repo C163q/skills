@@ -27,6 +27,7 @@ SLASH_ACTIONS = {
     "mcp": ["mcp"],
     "model": ["models", "start --model ID"],
     "new": ["start (use a fresh state directory)"],
+    "permissions": ["permissions", "start --permission-preset NAME", "select-permissions NAME"],
     "rename": ["rename NAME"],
     "review": ["review --uncommitted", "review --base BRANCH", "review --commit SHA"],
     "skills": ["skills", "send --skill NAME"],
@@ -38,6 +39,9 @@ READ_METHODS = {"models": "model/list", "mcp": "mcpServerStatus/list",
 CONFIGURATION_FIELDS = ("model", "modelProvider", "reasoningEffort")
 SANDBOX_TYPES = {"read-only": "readOnly", "workspace-write": "workspaceWrite",
                  "danger-full-access": "dangerFullAccess"}
+PROFILE_SANDBOXES = {":read-only": "read-only", ":workspace": "workspace-write",
+                     ":danger-full-access": "danger-full-access"}
+APPROVAL_POLICIES = ("never", "on-request")
 APPROVAL_METHODS = ("item/commandExecution/requestApproval", "item/fileChange/requestApproval",
                     "item/permissions/requestApproval")
 
@@ -96,13 +100,35 @@ def confirmed_configuration(response, expected):
     return configuration
 
 
-def check_permissions(response, expected):
+def permission_preset(permissions):
+    if "profile" in permissions and permissions["profile"] not in PROFILE_SANDBOXES:
+        return "profile:" + permissions["profile"]
+    if (permissions.get("approvalsReviewer") == "auto_review" and permissions.get("sandbox") == "workspace-write"
+            and permissions.get("approvalPolicy") == "on-request"):
+        return "auto"
+    return permissions.get("sandbox")
+
+
+def permission_params(permissions):
+    if "profile" not in permissions:
+        return permissions
+    return {"permissions": permissions["profile"], "approvalPolicy": permissions["approvalPolicy"],
+            "approvalsReviewer": permissions["approvalsReviewer"]}
+
+
+def reported_permissions(response):
     actual = {key: response.get(key) for key in ("approvalPolicy", "approvalsReviewer")}
-    actual["sandbox"] = (response.get("sandbox") or {}).get("type")
+    sandbox = (response.get("sandbox") or response.get("sandboxPolicy") or {}).get("type")
+    actual["sandbox"] = next((name for name, kind in SANDBOX_TYPES.items() if kind == sandbox), sandbox)
+    if profile := response.get("activePermissionProfile"):
+        actual["profile"] = profile["id"]
+    return actual
+
+
+def check_permissions(actual, expected):
     for key, requested in expected.items():
-        value = SANDBOX_TYPES[requested] if key == "sandbox" else requested
-        if actual[key] != value:
-            raise RuntimeError(f"Codex reported {key}={actual[key]!r}, expected {value!r}")
+        if actual.get(key) != requested:
+            raise RuntimeError(f"Codex reported {key}={actual.get(key)!r}, expected {requested!r}")
 
 
 class AppServer:
@@ -183,6 +209,8 @@ class Broker:
         self.cwd = None
         self.configuration = None
         self.permissions = {}
+        self.observed_permissions = None
+        self.settings_updated = threading.Event()
         self.pending_approvals = {}
         self.turn = None
         self.review_turn_id = None
@@ -192,12 +220,15 @@ class Broker:
         self.events_lock = threading.Lock()
         self.closed = False
 
-    def initialize(self):
+    def initialize_server(self):
         self.rpc.call("initialize", {
             "clientInfo": {"name": "codex_subagent_skill", "version": "1.0"},
             "capabilities": {"experimentalApi": True},
         })
         self.rpc.write({"method": "initialized"})
+
+    def initialize(self):
+        self.initialize_server()
         if self.record_path.exists():
             saved = json.loads(self.record_path.read_text())
             if saved["codexHome"] != codex_home():
@@ -205,15 +236,18 @@ class Broker:
             self.thread_id = saved["threadId"]
             self.cwd = saved["cwd"]
             expected = saved.get("configuration", {})
+            if not saved.get("sandbox") and not saved.get("profile"):
+                raise RuntimeError("Saved thread is missing its sandbox or permission profile")
             self.permissions = {"approvalPolicy": saved.get("approvalPolicy", "never"),
                                 "approvalsReviewer": saved.get("approvalsReviewer", "user"),
-                                "sandbox": saved["sandbox"]}
+                                **{key: saved[key] for key in ("sandbox", "profile") if key in saved}}
             resumed = self.rpc.call("thread/resume", {
                 "threadId": self.thread_id, "cwd": self.cwd, "excludeTurns": True,
-                **self.permissions,
+                **permission_params(self.permissions),
                 **configuration_params(expected),
             })
-            check_permissions(resumed, self.permissions)
+            self.observed_permissions = reported_permissions(resumed)
+            check_permissions(self.observed_permissions, self.permissions)
             self.configuration = confirmed_configuration(resumed, expected)
             page = self.rpc.call("thread/turns/list", {
                 "threadId": self.thread_id, "limit": 1, "itemsView": "notLoaded",
@@ -223,6 +257,77 @@ class Broker:
                     self.turn = turn_summary(page["data"][0])
                     if self.turn["status"] == "inProgress" and resumed["thread"]["status"]["type"] == "idle":
                         self.turn["status"] = "unknown"
+
+    def permission_options(self, cwd):
+        requirements = self.rpc.call("configRequirements/read", None).get("requirements") or {}
+        reviewers = requirements.get("allowedApprovalsReviewers")
+        policies = requirements.get("allowedApprovalPolicies")
+        allowed = [p for p in APPROVAL_POLICIES if policies is None or p in policies]
+        sandboxes = requirements.get("allowedSandboxModes")
+        options = []
+        params = {"cwd": cwd}
+        while True:
+            page = self.rpc.call("permissionProfile/list", params)
+            for profile in page["data"]:
+                if not profile["allowed"]:
+                    continue
+                name = profile["id"]
+                sandbox = PROFILE_SANDBOXES.get(name)
+                if sandbox and sandboxes is not None and sandbox not in sandboxes:
+                    continue
+                option = {"profile": name, "description": profile.get("description")}
+                if sandbox:
+                    option["sandbox"] = sandbox
+                if allowed and (reviewers is None or "user" in reviewers):
+                    options.append({**option, "value": sandbox or "profile:" + name,
+                                    "approvalPolicies": allowed, "approvalsReviewer": "user"})
+                if (sandbox == "workspace-write" and "on-request" in allowed
+                        and (reviewers is None or "auto_review" in reviewers)):
+                    options.append({**option, "value": "auto", "approvalPolicies": ["on-request"],
+                                    "approvalsReviewer": "auto_review"})
+            if not page.get("nextCursor"):
+                return options
+            params = {"cwd": cwd, "cursor": page["nextCursor"]}
+
+    def resolve_preset(self, cwd, preset, policy):
+        for option in self.permission_options(cwd):
+            if option["value"] == preset:
+                policy = policy or ("on-request" if preset == "auto" else "never")
+                if policy not in option["approvalPolicies"]:
+                    raise RuntimeError(f"{preset} does not allow approval policy {policy}. Run permissions")
+                selected = {k: option[k] for k in ("profile", "sandbox", "approvalsReviewer") if k in option}
+                return {**selected, "approvalPolicy": policy}
+        raise RuntimeError(f"Permission preset {preset!r} is unavailable. Run permissions")
+
+    def save_thread(self):
+        tmp = self.record_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({
+            "cwd": self.cwd, **self.permissions, "threadId": self.thread_id,
+            "codexHome": codex_home(), "configuration": self.configuration,
+        }))
+        tmp.replace(self.record_path)
+
+    def select_permissions(self, permissions):
+        # A no-op update need not produce a settings notification.
+        with self.events_lock:
+            current = self.observed_permissions or self.permissions
+            self.settings_updated.clear()
+        try:
+            if any(current.get(key) != value for key, value in permissions.items()):
+                self.rpc.call("thread/settings/update", {"threadId": self.thread_id, **permission_params(permissions)})
+                if not self.settings_updated.wait(timeout=5):
+                    raise RuntimeError("Codex did not confirm the permission change. Use attach")
+            with self.events_lock:
+                current = self.observed_permissions or self.permissions
+                check_permissions(current, permissions)
+                self.permissions = permissions
+            self.save_thread()
+        except (RuntimeError, OSError):
+            # Keep the last confirmed record for attach if the RPC outcome is uncertain.
+            self.closed = True
+            raise
+        return {"threadId": self.thread_id, "permissionPreset": permission_preset(permissions),
+                "permissions": current}
 
     def on_request(self, message):
         method, params = message["method"], message.get("params") or {}
@@ -270,6 +375,10 @@ class Broker:
         if params.get("threadId") != self.thread_id:
             return
         with self.events_lock:
+            if method == "thread/settings/updated":
+                self.observed_permissions = reported_permissions(params["threadSettings"])
+                self.settings_updated.set()
+                return
             if method == "thread/tokenUsage/updated":
                 usage = params["tokenUsage"]
                 used = usage["last"]["totalTokens"]
@@ -328,8 +437,10 @@ class Broker:
 
     def status(self):
         with self.events_lock:
+            permissions = self.observed_permissions or self.permissions
             return {"threadId": self.thread_id, "configuration": self.configuration, "turn": self.turn,
-                    "permissions": self.permissions,
+                    "permissions": permissions, "permissionPreset": permission_preset(permissions),
+                    "requestedPreset": permission_preset(self.permissions),
                     "pendingApprovals": [approval for _, approval in self.pending_approvals.values()],
                     "progress": list(self.progress.values())}
 
@@ -368,7 +479,8 @@ class Broker:
             if review and self.turn["status"] == "inProgress":
                 self.review_turn_id = turn["id"]
         return {"threadId": self.thread_id, "configuration": self.configuration, "turn": turn,
-                "permissions": self.permissions}
+                "permissions": self.observed_permissions or self.permissions,
+                "permissionPreset": permission_preset(self.permissions)}
 
     def compact(self, previous):
         self.turn_started.clear()
@@ -419,38 +531,46 @@ class Broker:
         if action == "start":
             if self.thread_id:
                 raise RuntimeError("This directory already has a thread. Use status, attach, or send")
-            auto_review = request.get("approve_for_me", False)
-            permissions = {
-                "sandbox": request.get("sandbox") or ("workspace-write" if auto_review else "read-only"),
-                "approvalPolicy": "on-request" if auto_review else request.get("approval_policy", "never"),
-                "approvalsReviewer": "auto_review" if auto_review else "user",
-            }
-            settings = {"cwd": request["cwd"], **permissions}
+            if request.get("permission_preset") is not None:
+                try:
+                    permissions = self.resolve_preset(request["cwd"], request["permission_preset"],
+                                                      request.get("approval_policy"))
+                except (RuntimeError, OSError):
+                    self.closed = True
+                    raise
+            else:
+                auto_review = request.get("approve_for_me", False)
+                permissions = {
+                    "sandbox": request.get("sandbox") or ("workspace-write" if auto_review else "read-only"),
+                    "approvalPolicy": "on-request" if auto_review else request.get("approval_policy") or "never",
+                    "approvalsReviewer": "auto_review" if auto_review else "user",
+                }
+            settings = {"cwd": request["cwd"], **permission_params(permissions)}
             turn_input = self.prompt_input(request, settings["cwd"])
             expected = {"model": request.get("model"), "reasoningEffort": request.get("effort")}
             configuration_overrides = configuration_params(expected)
             if expected["model"] is not None:
                 configuration_overrides["allowProviderModelFallback"] = False
             response = self.rpc.call("thread/start", {**settings, **configuration_overrides})
-            check_permissions(response, permissions)
+            observed = reported_permissions(response)
+            check_permissions(observed, permissions)
             configuration = confirmed_configuration(response, expected)
-            thread_id = response["thread"]["id"]
-            tmp = self.record_path.with_suffix(".tmp")
-            tmp.write_text(json.dumps({
-                **settings, "threadId": thread_id, "codexHome": codex_home(),
-                "configuration": configuration,
-            }))
-            tmp.replace(self.record_path)
-            self.thread_id = thread_id
+            self.thread_id = response["thread"]["id"]
             self.cwd = settings["cwd"]
             self.configuration = configuration
             self.permissions = permissions
+            self.observed_permissions = observed
+            self.save_thread()
             return self.start_turn(turn_input)
         if not self.thread_id:
             raise RuntimeError("No thread yet. Use start")
         current = self.status()
         if action in ("status", "attach"):
             return current
+        if action == "permissions":
+            return {"threadId": self.thread_id, "permissions": current["permissions"],
+                    "permissionPreset": current["permissionPreset"], "requestedPreset": current["requestedPreset"],
+                    "options": self.permission_options(self.cwd)}
         if action == "context":
             with self.events_lock:
                 return {"threadId": self.thread_id, "context": self.context_usage}
@@ -474,8 +594,15 @@ class Broker:
         if action == "history":
             return self.history(request)
         active = current["turn"] and current["turn"]["status"] == "inProgress"
-        if action in ("send", "close", "compact", "review") and active:
+        if action in ("send", "close", "compact", "review", "select-permissions") and active:
             raise RuntimeError("A turn is active. Wait, steer, or interrupt it first")
+        if action == "select-permissions":
+            if current["pendingApprovals"]:
+                raise RuntimeError("An approval is pending. Check status")
+            permissions = self.resolve_preset(self.cwd, request["preset"], request.get("approval_policy"))
+            return self.select_permissions(permissions)
+        if action in ("send", "review", "compact", "steer"):
+            check_permissions(current["permissions"], self.permissions)
         if action == "send":
             return self.start_turn(self.prompt_input(request, self.cwd))
         if action == "compact":
@@ -593,9 +720,11 @@ def cli(argv):
     commands = parser.add_subparsers(dest="action", required=True)
     start = commands.add_parser("start")
     start.add_argument("--cwd", type=Path, default=Path.cwd())
-    start.add_argument("--sandbox", choices=SANDBOX_TYPES, help="defaults to read-only")
+    access = start.add_mutually_exclusive_group()
+    access.add_argument("--sandbox", choices=SANDBOX_TYPES, help="defaults to read-only")
+    access.add_argument("--permission-preset", help="value from permissions, including auto for automatic review")
     approval_mode = start.add_mutually_exclusive_group()
-    approval_mode.add_argument("--approval-policy", choices=("never", "on-request"), default="never")
+    approval_mode.add_argument("--approval-policy", choices=APPROVAL_POLICIES, help="default: never, on-request for auto")
     approval_mode.add_argument("--approve-for-me", action="store_true",
                                help="use Codex automatic review with workspace-write")
     start.add_argument("--model", help="Codex model ID to require for this thread")
@@ -613,6 +742,11 @@ def cli(argv):
     approve.add_argument("decision", choices=("allow", "deny"))
     for action in ("status", "attach", "close"):
         commands.add_parser(action)
+    permissions = commands.add_parser("permissions", help="list available presets and current thread permissions")
+    permissions.add_argument("--cwd", type=Path, help="workspace for discovery before start")
+    select = commands.add_parser("select-permissions", help="choose a preset while idle")
+    select.add_argument("preset", help="value returned by permissions")
+    select.add_argument("--approval-policy", choices=APPROVAL_POLICIES, help="default: never, on-request for auto")
     commands.add_parser("context", help="show the latest App Server context usage sample")
     commands.add_parser("skills", help="list skills discovered for this thread's workspace")
     commands.add_parser("compact", help="start native compaction in the idle thread")
@@ -656,10 +790,29 @@ def cli(argv):
         parser.error("state path is too long for a Unix socket. Use a shorter writable path")
     if args.action == "attach" and not (state / "thread.json").is_file():
         parser.error("state has no saved thread. Use start")
+    if args.action == "permissions":
+        if not (state / "thread.json").is_file():
+            cwd = str((args.cwd or Path.cwd()).resolve(strict=True))
+            broker = Broker(state)
+            broker.rpc = AppServer(broker.notify, broker.on_request)
+            try:
+                broker.initialize_server()
+                print(json.dumps({"options": broker.permission_options(cwd)}))
+            finally:
+                broker.rpc.close()
+            return
+        if request.pop("cwd") is not None:
+            permissions.error("--cwd only applies before start")
     if args.action == "start":
+        if args.approve_for_me and args.permission_preset is not None:
+            start.error("--permission-preset cannot be combined with --approve-for-me")
         if args.approve_for_me and args.sandbox not in (None, "workspace-write"):
             start.error("--approve-for-me requires workspace-write")
         request["cwd"] = str(args.cwd.resolve(strict=True))
+    if args.action in ("start", "select-permissions"):
+        preset = args.permission_preset if args.action == "start" else args.preset
+        if preset == "auto" and args.approval_policy == "never":
+            parser.error("auto requires --approval-policy on-request")
     if args.action == "review":
         if args.base is not None:
             request["target"] = {"type": "baseBranch", "branch": args.base}
